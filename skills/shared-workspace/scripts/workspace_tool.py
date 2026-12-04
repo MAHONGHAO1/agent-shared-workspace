@@ -45,6 +45,8 @@ DEFAULT_FILES_ZH = {
     "board": "全局工作台.md",
     "log": "全局复用与踩坑日志.md",
     "sop": "新项目创建SOP.md",
+    "inbox": "记忆收件箱.md",
+    "index": "",
 }
 
 DEFAULT_FILES_EN = {
@@ -52,10 +54,20 @@ DEFAULT_FILES_EN = {
     "board": "WORKSPACE.md",
     "log": "EXPERIENCES.md",
     "sop": "NEW_PROJECT_SOP.md",
+    "inbox": "INBOX.md",
+    "index": "",
+}
+
+DEFAULT_PROJECT_CFG = {
+    "prefix": "Project_",
+    "layout": "compact",
+    "handoff_relpath": "docs/当前状态与交接.md",
+    "sink_relpath": "docs/踩坑与复用经验.md",
 }
 
 CONFIG_FILENAME = "workspace.config.json"
 LOCK_FILENAME = ".workspace.lock"
+PROJECT_DIR_RE = re.compile(r"^Project_?(\d+)_(.+)$")
 
 
 def resolve_workspace_root() -> Path:
@@ -68,8 +80,8 @@ def resolve_workspace_root() -> Path:
     return Path.cwd().resolve()
 
 
-def load_workspace_config(root: Path) -> tuple[str, dict[str, str]]:
-    """Load language and filenames from workspace.config.json or auto-detect layout."""
+def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Load language, filenames, and project layout from workspace.config.json or auto-detect."""
     cfg_path = root / CONFIG_FILENAME
     if cfg_path.is_file():
         try:
@@ -78,27 +90,41 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str]]:
             defaults = DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH
             files = dict(defaults)
             if isinstance(data.get("files"), dict):
-                for key in ("agents", "board", "log", "sop"):
+                for key in ("agents", "board", "log", "sop", "inbox", "index"):
                     val = data["files"].get(key)
                     if isinstance(val, str) and val.strip():
                         files[key] = val.strip()
-            return lang, files
+            project_cfg = dict(DEFAULT_PROJECT_CFG)
+            raw_proj = data.get("project")
+            if isinstance(raw_proj, dict):
+                layout = str(raw_proj.get("layout", project_cfg["layout"])).strip() or "compact"
+                project_cfg["layout"] = layout
+                if layout == "five_folders":
+                    project_cfg["handoff_relpath"] = "04_复盘沉淀/当前状态与交接.md"
+                    project_cfg["sink_relpath"] = "04_复盘沉淀/踩坑与复用经验.md"
+                for key in ("prefix", "handoff_relpath", "sink_relpath"):
+                    val = raw_proj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        project_cfg[key] = val.strip()
+            return lang, files, project_cfg
         except (OSError, json.JSONDecodeError):
             pass
 
     if (root / DEFAULT_FILES_EN["log"]).exists() or (root / DEFAULT_FILES_EN["board"]).exists():
         if not (root / DEFAULT_FILES_ZH["log"]).exists() and not (root / DEFAULT_FILES_ZH["board"]).exists():
-            return "en", dict(DEFAULT_FILES_EN)
+            return "en", dict(DEFAULT_FILES_EN), dict(DEFAULT_PROJECT_CFG)
 
-    return "zh", dict(DEFAULT_FILES_ZH)
+    return "zh", dict(DEFAULT_FILES_ZH), dict(DEFAULT_PROJECT_CFG)
 
 
 WORKSPACE_ROOT = resolve_workspace_root()
-WORKSPACE_LANG, WORKSPACE_FILES = load_workspace_config(WORKSPACE_ROOT)
+WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT = load_workspace_config(WORKSPACE_ROOT)
 GLOBAL_LOG = WORKSPACE_ROOT / WORKSPACE_FILES["log"]
 GLOBAL_BOARD = WORKSPACE_ROOT / WORKSPACE_FILES["board"]
 SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
 AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
+GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
+GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
 LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
 
 
@@ -218,7 +244,7 @@ def get_dirty_files() -> tuple[bool, list[str], str]:
 
 
 def find_project_dir(proj_key: str) -> Path | None:
-    """Find a Project_xxx directory by number (e.g. 13, 013, P013) or name substring."""
+    """Find a Project_xxx or Projectxxx directory by number (e.g. 13, 013, P013) or substring."""
     proj_key_clean = proj_key.strip()
     m = re.match(r"^[pP]?(\d+)$", proj_key_clean)
     target_num = int(m.group(1)) if m else None
@@ -226,15 +252,18 @@ def find_project_dir(proj_key: str) -> Path | None:
     if not WORKSPACE_ROOT.exists():
         return None
 
-    for entry in WORKSPACE_ROOT.iterdir():
-        if entry.is_dir() and entry.name.startswith("Project_"):
-            if target_num is not None:
-                em = re.match(r"^Project_(\d+)_", entry.name)
-                if em and int(em.group(1)) == target_num:
-                    return entry
-            else:
-                if proj_key_clean.lower() in entry.name.lower():
-                    return entry
+    for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda x: x.name):
+        if not entry.is_dir():
+            continue
+        pm = PROJECT_DIR_RE.match(entry.name)
+        if not pm:
+            continue
+        if target_num is not None:
+            if int(pm.group(1)) == target_num:
+                return entry
+        else:
+            if proj_key_clean.lower() in entry.name.lower():
+                return entry
     return None
 
 
@@ -373,7 +402,11 @@ def cmd_init(lang: str = "zh", no_git: bool = False) -> None:
                 created.append(filename)
 
         cfg_path = WORKSPACE_ROOT / CONFIG_FILENAME
-        files_map = DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH
+        files_map = {
+            k: v
+            for k, v in (DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH).items()
+            if k != "index" or v
+        }
         if cfg_path.exists():
             skipped.append(CONFIG_FILENAME)
         else:
@@ -561,7 +594,7 @@ def cmd_exp_add(
     sink_proj: str | None = None,
     agent: str = "Agent",
     raw_tags: list[str] | None = None,
-) -> None:
+) -> str:
     if not GLOBAL_LOG.exists():
         print(f"错误: 找不到 {GLOBAL_LOG}", file=sys.stderr)
         sys.exit(1)
@@ -574,6 +607,8 @@ def cmd_exp_add(
         missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_tags]
         if missing_tags:
             display_title = f"{display_title} {' '.join(missing_tags)}"
+
+    sink_relpath = WORKSPACE_PROJECT["sink_relpath"]
 
     with WorkspaceLock():
         next_id = get_max_exp_id() + 1
@@ -588,10 +623,9 @@ def cmd_exp_add(
 
         if sink_dir:
             p_name = sink_dir.name
-            docs_dir = sink_dir / "docs"
-            docs_dir.mkdir(exist_ok=True)
-            sink_file = docs_dir / "踩坑与复用经验.md"
-            location_str = f"下沉；{p_name} `docs/踩坑与复用经验.md`"
+            sink_file = sink_dir / sink_relpath
+            sink_file.parent.mkdir(parents=True, exist_ok=True)
+            location_str = f"下沉；{p_name} `{sink_relpath}`"
 
             exp_body = (
                 f"### {exp_tag}｜{today}｜{display_title}\n\n"
@@ -662,6 +696,7 @@ def cmd_exp_add(
     if tag_str:
         print(f"标签: {tag_str}")
     print(f"位置: {location_str}")
+    return exp_tag
 
 
 def cmd_exp_update(exp_id: str, note: str, agent: str = "Agent") -> None:
@@ -692,10 +727,12 @@ def cmd_exp_update(exp_id: str, note: str, agent: str = "Agent") -> None:
             if f"| {exp_id} |" in line and ("下沉" in line or "sunk" in line.lower()):
                 parts = [p.strip() for p in line.split("|")]
                 loc = parts[5] if len(parts) >= 6 else ""
-                m_proj = re.search(r"(Project_\d+_[^`\s]+)", loc)
+                m_proj = re.search(r"(Project_?\d+_[^`\s]+)", loc)
                 if m_proj:
                     p_dir = WORKSPACE_ROOT / m_proj.group(1)
-                    sink_file = p_dir / "docs" / "踩坑与复用经验.md"
+                    m_rel = re.search(r"`([^`]+)`", loc)
+                    rel_path = m_rel.group(1) if m_rel else WORKSPACE_PROJECT["sink_relpath"]
+                    sink_file = p_dir / rel_path
                     if sink_file.exists():
                         s_content = read_text(sink_file)
                         s_m = re.search(pat, s_content, re.DOTALL)
@@ -712,6 +749,256 @@ def cmd_exp_update(exp_id: str, note: str, agent: str = "Agent") -> None:
 
 
 # -------------------------------------------------------------
+# Inbox Operations (Stage, List, Promote)
+# -------------------------------------------------------------
+def _normalize_inbox_id(raw_id: str) -> str:
+    clean = raw_id.strip().upper()
+    if clean.startswith("INBOX-"):
+        return clean
+    if clean.isdigit():
+        return f"INBOX-{int(clean):03d}"
+    return clean
+
+
+def _ensure_inbox_file() -> None:
+    if GLOBAL_INBOX.exists():
+        return
+    GLOBAL_INBOX.parent.mkdir(parents=True, exist_ok=True)
+    if WORKSPACE_LANG == "en":
+        skeleton = "# Memory Inbox\n\n## Pending Candidates\n"
+    else:
+        skeleton = "# 记忆收件箱\n\n## 当前候选\n"
+    write_text(GLOBAL_INBOX, skeleton)
+
+
+def get_max_inbox_id() -> int:
+    if not GLOBAL_INBOX.exists():
+        return 0
+    content = read_text(GLOBAL_INBOX)
+    max_id = 0
+    for match in re.finditer(r"^##\s+INBOX-(\d+)\b", content, re.MULTILINE):
+        val = int(match.group(1))
+        if val > max_id:
+            max_id = val
+    return max_id
+
+
+def _parse_inbox_sections(content: str) -> list[dict[str, str]]:
+    """Split inbox markdown into candidate sections (supports INBOX-XXX and legacy dated headings)."""
+    sections: list[dict[str, str]] = []
+    heading_pat = re.compile(r"^(##\s+(?:INBOX-\d+\b|\d{4}-\d{2}-\d{2}_)[^\n]*)", re.MULTILINE)
+    matches = list(heading_pat.finditer(content))
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(content)
+        block = content[start:end].strip()
+        header = m.group(1).strip()
+
+        id_match = re.match(r"^##\s+(INBOX-\d+)\b", header)
+        item_id = id_match.group(1) if id_match else f"LEGACY-{idx + 1:03d}"
+
+        status_match = re.search(r"^(?:处理状态|Status)[：:]\s*(.+)$", block, re.MULTILINE)
+        status_raw = status_match.group(1).strip() if status_match else "待巡检"
+        if "已提升" in status_raw or "promoted" in status_raw.lower():
+            status_kind = "promoted"
+        elif "已合并" in status_raw or "已降级" in status_raw or "已删除" in status_raw:
+            status_kind = "closed"
+        else:
+            status_kind = "pending"
+
+        sections.append(
+            {
+                "id": item_id,
+                "header": header,
+                "status_raw": status_raw,
+                "status_kind": status_kind,
+                "block": block,
+                "start": str(start),
+                "end": str(end),
+            }
+        )
+    return sections
+
+
+def cmd_inbox_add(
+    title: str,
+    source: str = "Agent",
+    raw_tags: list[str] | None = None,
+    suggestion: str = "",
+    phenomenon: str = "",
+    cause: str = "",
+    solution: str = "",
+    criteria: str = "",
+    content_note: str = "",
+) -> str:
+    tags = parse_tags(raw_tags)
+    tag_str = " ".join(f"#{t}" for t in tags)
+    display_title = title.strip()
+    if tags:
+        existing_tags = {t.lower() for t in extract_hashtags(display_title)}
+        missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_tags]
+        if missing_tags:
+            display_title = f"{display_title} {' '.join(missing_tags)}"
+
+    with WorkspaceLock():
+        _ensure_inbox_file()
+        next_id = get_max_inbox_id() + 1
+        inbox_id = f"INBOX-{next_id:03d}"
+        today = datetime.date.today().strftime("%Y-%m-%d")
+
+        lines = [
+            f"## {inbox_id}｜{today}｜{display_title}",
+            "",
+            f"来源：{source}",
+        ]
+        if tag_str:
+            lines.append(f"标签：{tag_str}")
+        if content_note:
+            lines.extend(["", "候选内容：", "", content_note.strip()])
+        if phenomenon:
+            lines.append(f"现象：{phenomenon.strip()}")
+        if cause:
+            lines.append(f"定位：{cause.strip()}")
+        if solution:
+            lines.append(f"处理：{solution.strip()}")
+        if criteria:
+            lines.append(f"判据：{criteria.strip()}")
+        if suggestion:
+            lines.append(f"建议归属：{suggestion.strip()}")
+        lines.append("处理状态：待巡检")
+
+        entry_text = "\n".join(lines) + "\n"
+        old = read_text(GLOBAL_INBOX).rstrip()
+        write_text(GLOBAL_INBOX, old + "\n\n" + entry_text)
+
+    print(f"已暂存记忆候选: {inbox_id}")
+    print(f"标题: {display_title}")
+    if tag_str:
+        print(f"标签: {tag_str}")
+    print(f"文件: {GLOBAL_INBOX}")
+    return inbox_id
+
+
+def cmd_inbox_list(status_filter: str = "all") -> None:
+    if not GLOBAL_INBOX.exists():
+        print(f"收件箱文件不存在: {GLOBAL_INBOX}")
+        return
+    content = read_text(GLOBAL_INBOX)
+    items = _parse_inbox_sections(content)
+    filtered = [
+        it
+        for it in items
+        if status_filter == "all"
+        or (status_filter == "pending" and it["status_kind"] == "pending")
+        or (status_filter == "promoted" and it["status_kind"] == "promoted")
+    ]
+
+    print(f"=== 记忆收件箱 ({GLOBAL_INBOX}) [筛选: {status_filter}] ===")
+    if not filtered:
+        print("暂无匹配的收件箱候选条目。")
+        return
+    for it in filtered:
+        title_line = it["header"].lstrip("# ").strip()
+        print(f"- [{it['id']}] {title_line} | 状态: {it['status_raw']}")
+    print(f"\n共 {len(filtered)} 条记录。")
+
+
+def _extract_inbox_field(block: str, labels: tuple[str, ...]) -> str:
+    for label in labels:
+        m = re.search(rf"^(?:-\s*)?{re.escape(label)}[：:]\s*(.+)$", block, re.MULTILINE)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return ""
+
+
+def _extract_candidate_body(block: str) -> str:
+    m = re.search(
+        r"(?:候选内容|内容)[：:]\s*\n(.*?)(?=\n(?:建议归属|质量评分|处理状态|Status)[：:]|\Z)",
+        block,
+        re.DOTALL,
+    )
+    if not m:
+        return ""
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in m.group(1).splitlines() if ln.strip()]
+    return "；".join(lines)
+
+
+def cmd_inbox_promote(
+    inbox_id: str,
+    exp_type: str = "踩坑+复用方法",
+    sink_proj: str | None = None,
+    agent: str = "Agent",
+    title_override: str | None = None,
+) -> str:
+    norm_id = _normalize_inbox_id(inbox_id)
+    if not GLOBAL_INBOX.exists():
+        print(f"错误: 找不到收件箱文件 {GLOBAL_INBOX}", file=sys.stderr)
+        sys.exit(1)
+
+    with WorkspaceLock():
+        content = read_text(GLOBAL_INBOX)
+        items = _parse_inbox_sections(content)
+        target = next((it for it in items if it["id"] == norm_id), None)
+        if not target:
+            print(f"错误: 在收件箱中找不到条目 {norm_id}", file=sys.stderr)
+            sys.exit(1)
+
+        if target["status_kind"] == "promoted":
+            print(f"错误: {norm_id} 已提升（{target['status_raw']}），跳过重复提升。", file=sys.stderr)
+            sys.exit(1)
+
+        block = target["block"]
+        raw_title = re.sub(rf"^##\s+{re.escape(norm_id)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)", "", target["header"]).strip()
+        final_title = (title_override or raw_title).strip()
+        tags = extract_hashtags(block)
+
+        phenomenon = _extract_inbox_field(block, ("现象", "Phenomenon"))
+        cause = _extract_inbox_field(block, ("定位", "原因", "Cause"))
+        solution = _extract_inbox_field(block, ("处理", "正确做法", "Solution"))
+        criteria = _extract_inbox_field(block, ("判据", "验证", "Criteria"))
+        source = _extract_inbox_field(block, ("来源", "Source"))
+        candidate_body = _extract_candidate_body(block)
+
+        if not any((phenomenon, cause, solution, criteria)) and candidate_body:
+            solution = candidate_body
+        if not phenomenon and source:
+            phenomenon = f"来自收件箱 {norm_id}（{source}）"
+
+        exp_id = cmd_exp_add(
+            title=final_title,
+            exp_type=exp_type,
+            phenomenon=phenomenon,
+            cause=cause,
+            solution=solution,
+            criteria=criteria,
+            sink_proj=sink_proj,
+            agent=agent if agent != "Agent" else (source or agent),
+            raw_tags=tags or None,
+        )
+
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        new_status_line = f"处理状态：已提升（{exp_id}，{today}）"
+        if re.search(r"^(?:处理状态|Status)[：:].*$", block, re.MULTILINE):
+            updated_block = re.sub(
+                r"^(?:处理状态|Status)[：:].*$",
+                new_status_line,
+                block,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            updated_block = block.rstrip() + f"\n{new_status_line}"
+
+        start = int(target["start"])
+        end = int(target["end"])
+        new_content = content[:start] + updated_block + "\n" + content[end:].lstrip("\n")
+        write_text(GLOBAL_INBOX, new_content.rstrip() + "\n")
+
+    print(f"成功将 {norm_id} 提升为正式经验: {exp_id}")
+    return exp_id
+
+
+# -------------------------------------------------------------
 # Project Operations (Read, New, Update, Handoff)
 # -------------------------------------------------------------
 def get_max_project_id() -> int:
@@ -719,8 +1006,8 @@ def get_max_project_id() -> int:
     if not WORKSPACE_ROOT.exists():
         return 0
     for entry in WORKSPACE_ROOT.iterdir():
-        if entry.is_dir() and entry.name.startswith("Project_"):
-            m = re.match(r"^Project_(\d+)_", entry.name)
+        if entry.is_dir():
+            m = PROJECT_DIR_RE.match(entry.name)
             if m:
                 num = int(m.group(1))
                 if num > max_id:
@@ -734,13 +1021,14 @@ def cmd_project_list() -> None:
     projects: list[tuple[int, str, str]] = []
     if WORKSPACE_ROOT.exists():
         for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda x: x.name):
-            if entry.is_dir() and entry.name.startswith("Project_"):
-                m = re.match(r"^Project_(\d+)_", entry.name)
-                pid = int(m.group(1)) if m else 0
-                mtime = datetime.datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-                projects.append((pid, entry.name, mtime))
+            if entry.is_dir():
+                m = PROJECT_DIR_RE.match(entry.name)
+                if m:
+                    pid = int(m.group(1))
+                    mtime = datetime.datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                    projects.append((pid, entry.name, mtime))
 
-    for pid, name, mtime in sorted(projects, key=lambda x: x[0]):
+    for pid, name, mtime in sorted(projects, key=lambda x: (x[0], x[1])):
         print(f"P{pid:03d}   {name:<45} {mtime}")
     print(f"\n当前共 {len(projects)} 个项目，最大编号: P{get_max_project_id():03d}")
 
@@ -748,7 +1036,10 @@ def cmd_project_list() -> None:
 def cmd_project_new(name: str, owner: str = "Agent") -> None:
     with WorkspaceLock():
         next_id = get_max_project_id() + 1
-        dir_name = f"Project_{next_id:03d}_{name}"
+        prefix = WORKSPACE_PROJECT["prefix"]
+        layout = WORKSPACE_PROJECT["layout"]
+        handoff_relpath = WORKSPACE_PROJECT["handoff_relpath"]
+        dir_name = f"{prefix}{next_id:03d}_{name}"
         proj_dir = WORKSPACE_ROOT / dir_name
 
         if proj_dir.exists():
@@ -757,15 +1048,40 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 
         today = datetime.date.today().strftime("%Y-%m-%d")
 
-        proj_dir.mkdir(parents=True)
-        docs_dir = proj_dir / "docs"
-        docs_dir.mkdir()
-        (proj_dir / "output").mkdir()
-        (proj_dir / "tmp").mkdir()
+        if layout == "five_folders":
+            for sub in ("00_项目说明", "01_输入资料", "02_过程文件", "03_交付成果", "04_复盘沉淀"):
+                (proj_dir / sub).mkdir(parents=True, exist_ok=True)
 
-        readme_content = f"""# {name}
+            spec_content = f"""# {dir_name}
 
-- 项目编号：Project_{next_id:03d}
+- 目标：
+- 开始日期：{today}
+- 负责人或执行主体：{owner}
+- 当前状态：进行中
+- 输入来源：
+- 交付内容：
+- 明确不做/不改的边界：
+"""
+            write_text(proj_dir / "00_项目说明" / "项目说明.md", spec_content)
+
+            retro_content = f"""# {dir_name} 复盘
+
+- 已完成：
+- 未完成/待跟进：
+- 踩坑：
+- 下次检查点：
+"""
+            write_text(proj_dir / "04_复盘沉淀" / "复盘.md", retro_content)
+            entry_col = f"`00_项目说明/项目说明.md` → `{handoff_relpath}`"
+        else:
+            proj_dir.mkdir(parents=True)
+            (proj_dir / "docs").mkdir()
+            (proj_dir / "output").mkdir()
+            (proj_dir / "tmp").mkdir()
+
+            readme_content = f"""# {name}
+
+- 项目编号：{prefix}{next_id:03d}
 - 目标与范围：
 - 负责人或执行主体：{owner}
 - 当前状态：进行中
@@ -778,8 +1094,11 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
   - `tmp/`: 过程临时数据
 - 验证与交付标准：
 """
-        write_text(proj_dir / "README.md", readme_content)
+            write_text(proj_dir / "README.md", readme_content)
+            entry_col = f"`README.md` → `{handoff_relpath}`"
 
+        handoff_file = proj_dir / handoff_relpath
+        handoff_file.parent.mkdir(parents=True, exist_ok=True)
         handoff_content = f"""# 当前状态与交接
 
 - 项目：{dir_name}
@@ -795,22 +1114,32 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 ## 3. 未完成与下一步
 - 开始业务需求分析与一手事实核验。
 """
-        write_text(docs_dir / "当前状态与交接.md", handoff_content)
+        write_text(handoff_file, handoff_content)
 
         if GLOBAL_BOARD.exists():
             board_content = read_text(GLOBAL_BOARD)
-            new_row = f"| {next_id:03d} | {dir_name} | 进行中：初始化建项 | `README.md` → `docs/当前状态与交接.md` |\n"
-            pattern = r"(\| \d{3} \| Project_\d{3}_[^\n]+\n)"
+            new_row = f"| {next_id:03d} | {dir_name} | 进行中：初始化建项 | {entry_col} |\n"
+            pattern = r"(\|\s*\d{3}\s*\|\s*Project_?\d{3}_[^\n]+\n)"
             matches = list(re.finditer(pattern, board_content))
             if matches:
                 insert_pos = matches[-1].end()
+                updated_board = board_content[:insert_pos] + new_row + board_content[insert_pos:]
             else:
                 header = re.search(
                     r"\|\s*(?:编号|ID)\s*\|\s*(?:目录|Directory)\s*\|\s*(?:当前状态|Status)\s*\|\s*(?:接续入口|Entry)\s*\|\n\|\s*---[^\n]+\n",
                     board_content,
                 )
-                insert_pos = header.end() if header else len(board_content)
-            updated_board = board_content[:insert_pos] + new_row + board_content[insert_pos:]
+                if header:
+                    insert_pos = header.end()
+                    updated_board = board_content[:insert_pos] + new_row + board_content[insert_pos:]
+                else:
+                    updated_board = (
+                        board_content.rstrip()
+                        + "\n\n## 进行中与近期项目登记\n\n"
+                        + "| 编号 | 目录 | 当前状态 | 接续入口 |\n"
+                        + "| --- | --- | --- | --- |\n"
+                        + new_row
+                    )
             write_text(GLOBAL_BOARD, updated_board)
             print(f"已自动登记到 {GLOBAL_BOARD.name} 项目登记表。")
 
@@ -825,15 +1154,21 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
             print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
             sys.exit(1)
 
-        m = re.match(r"^Project_(\d+)_", p_dir.name)
-        num_str = m.group(1) if m else ""
+        m = PROJECT_DIR_RE.match(p_dir.name)
+        num_str = f"{int(m.group(1)):03d}" if m else ""
 
-        readme_file = p_dir / "README.md"
-        if readme_file.exists():
-            r_text = read_text(readme_file)
-            r_text = re.sub(r"-\s*(?:当前状态：|Status:\s*)[^\n]+", f"- 当前状态：{status}", r_text)
-            write_text(readme_file, r_text)
-            print(f"已更新 {p_dir.name}/README.md 中的当前状态。")
+        for meta_rel in ("README.md", "00_项目说明/项目说明.md"):
+            meta_file = p_dir / meta_rel
+            if meta_file.exists():
+                r_text = read_text(meta_file)
+                new_r_text = re.sub(
+                    r"-\s*(?:\*\*)?(?:当前状态|Status)(?:\*\*)?[：:]\s*[^\n]+",
+                    f"- 当前状态：{status}",
+                    r_text,
+                )
+                if new_r_text != r_text:
+                    write_text(meta_file, new_r_text)
+                    print(f"已更新 {p_dir.name}/{meta_rel} 中的当前状态。")
 
         if GLOBAL_BOARD.exists() and num_str:
             b_text = read_text(GLOBAL_BOARD)
@@ -845,6 +1180,18 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
                 b_text = re.sub(row_pat, repl, b_text)
                 write_text(GLOBAL_BOARD, b_text)
                 print(f"已同步更新 {GLOBAL_BOARD.name} 登记表状态。")
+            else:
+                header = re.search(
+                    r"\|\s*(?:编号|ID)\s*\|\s*(?:目录|Directory)\s*\|\s*(?:当前状态|Status)\s*\|\s*(?:接续入口|Entry)\s*\|\n\|\s*---[^\n]+\n",
+                    b_text,
+                )
+                if header:
+                    default_entry = entry.strip() if entry else f"`{WORKSPACE_PROJECT['handoff_relpath']}`"
+                    new_row = f"| {num_str} | {p_dir.name} | {status.strip()} | {default_entry} |\n"
+                    matches = list(re.finditer(r"(\|\s*\d{3}\s*\|\s*Project_?\d{3}_[^\n]+\n)", b_text))
+                    pos = matches[-1].end() if matches else header.end()
+                    write_text(GLOBAL_BOARD, b_text[:pos] + new_row + b_text[pos:])
+                    print(f"已补登并更新 {GLOBAL_BOARD.name} 登记表状态。")
 
 
 def cmd_handoff_record(
@@ -862,9 +1209,8 @@ def cmd_handoff_record(
             sys.exit(1)
 
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        docs_dir = p_dir / "docs"
-        docs_dir.mkdir(exist_ok=True)
-        handoff_file = docs_dir / "当前状态与交接.md"
+        handoff_file = p_dir / WORKSPACE_PROJECT["handoff_relpath"]
+        handoff_file.parent.mkdir(parents=True, exist_ok=True)
 
         done_lines = "\n".join(f"- {line.strip()}" for line in done.splitlines() if line.strip())
         todo_lines = "\n".join(f"- {line.strip()}" for line in todo.splitlines() if line.strip()) if todo else "- 待定"
@@ -889,7 +1235,7 @@ def cmd_handoff_record(
             old_text = read_text(handoff_file)
             write_text(handoff_file, old_text.rstrip() + "\n\n" + turn_block.strip() + "\n")
         else:
-            header = f"# 当前状态与交接\n\n- 项目：{p_dir.name}\n"
+            header = f"# 当前状态与交接\n\n- 项目：{p_dir.name}\n\n"
             write_text(handoff_file, header + turn_block.strip() + "\n")
 
         print(f"已向 {handoff_file} 写入交接记忆记录。")
@@ -1019,6 +1365,36 @@ def main() -> None:
     exp_up_p.add_argument("--note", required=True, help="补充内容或验证结论")
     exp_up_p.add_argument("--agent", default="Agent", help="记录主体 Agent")
 
+    # --- inbox ---
+    inbox_parser = subparsers.add_parser("inbox", help="两阶段记忆收件箱（暂存、巡检与提升）")
+    inbox_sub = inbox_parser.add_subparsers(dest="inbox_command")
+
+    inbox_add_p = inbox_sub.add_parser("add", help="暂存待确认的候选经验到记忆收件箱")
+    inbox_add_p.add_argument("--title", required=True, help="候选经验一句话标题")
+    inbox_add_p.add_argument("--source", default="Agent", help="来源 Agent 或项目")
+    inbox_add_p.add_argument("--tag", action="append", default=None, help="分类标签（如 --tag docker,linux）")
+    inbox_add_p.add_argument("--suggestion", default="", help="建议归属")
+    inbox_add_p.add_argument("--phenomenon", default="", help="触发条件与现象")
+    inbox_add_p.add_argument("--cause", default="", help="定位与原因")
+    inbox_add_p.add_argument("--solution", default="", help="处理与正确做法")
+    inbox_add_p.add_argument("--criteria", default="", help="验证判据")
+    inbox_add_p.add_argument("--content", default="", help="自由格式候选内容")
+
+    inbox_list_p = inbox_sub.add_parser("list", help="列出收件箱候选条目")
+    inbox_list_p.add_argument(
+        "--status",
+        choices=["pending", "promoted", "all"],
+        default="all",
+        help="按状态筛选（pending/promoted/all，默认 all）",
+    )
+
+    inbox_promote_p = inbox_sub.add_parser("promote", help="将收件箱条目原子提升为正式 EXP-XXX")
+    inbox_promote_p.add_argument("inbox_id", help="收件箱编号，如 INBOX-001 或 001")
+    inbox_promote_p.add_argument("--type", default="踩坑+复用方法", help="经验类型")
+    inbox_promote_p.add_argument("--sink", default=None, help="下沉目标项目编号/目录")
+    inbox_promote_p.add_argument("--agent", default="Agent", help="提升确认主体")
+    inbox_promote_p.add_argument("--title", default=None, help="可选覆盖标题")
+
     # --- project ---
     proj_parser = subparsers.add_parser("project", help="项目管理与 SOP 建项")
     proj_sub = proj_parser.add_subparsers(dest="proj_command")
@@ -1075,6 +1451,31 @@ def main() -> None:
                 cmd_exp_update(args.exp_id, args.note, args.agent)
             else:
                 exp_parser.print_help()
+        elif args.command == "inbox":
+            if args.inbox_command == "add":
+                cmd_inbox_add(
+                    title=args.title,
+                    source=args.source,
+                    raw_tags=args.tag,
+                    suggestion=args.suggestion,
+                    phenomenon=args.phenomenon,
+                    cause=args.cause,
+                    solution=args.solution,
+                    criteria=args.criteria,
+                    content_note=args.content,
+                )
+            elif args.inbox_command == "list":
+                cmd_inbox_list(status_filter=args.status)
+            elif args.inbox_command == "promote":
+                cmd_inbox_promote(
+                    inbox_id=args.inbox_id,
+                    exp_type=args.type,
+                    sink_proj=args.sink,
+                    agent=args.agent,
+                    title_override=args.title,
+                )
+            else:
+                inbox_parser.print_help()
         elif args.command == "project":
             if args.proj_command == "list":
                 cmd_project_list()

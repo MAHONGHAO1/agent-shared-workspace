@@ -114,8 +114,60 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "inbox_add",
+        "description": "Stage an unconfirmed candidate lesson or pitfall into the memory inbox (two-stage governance).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {"type": "string", "description": "Short candidate title."},
+                "source": {"type": "string", "default": "mcp-agent", "description": "Source agent or project."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional classification tags."},
+                "suggestion": {"type": "string", "default": "", "description": "Suggested target layer."},
+                "phenomenon": {"type": "string", "default": "", "description": "Observed symptom."},
+                "cause": {"type": "string", "default": "", "description": "Root cause."},
+                "solution": {"type": "string", "default": "", "description": "Verified solution or workaround."},
+                "criteria": {"type": "string", "default": "", "description": "Verification criteria."},
+                "content": {"type": "string", "default": "", "description": "Optional freeform candidate content."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "inbox_list",
+        "description": "List staged memory inbox candidates filtered by status (pending, promoted, or all).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "promoted", "all"],
+                    "default": "all",
+                    "description": "Filter by candidate status.",
+                },
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "inbox_promote",
+        "description": "Atomically promote a confirmed INBOX-XXX item into a formal EXP-XXX entry.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["inbox_id"],
+            "properties": {
+                "inbox_id": {"type": "string", "description": "Inbox ID such as INBOX-001 or 001."},
+                "exp_type": {"type": "string", "default": "踩坑+复用方法", "description": "Experience category label."},
+                "sink": {"type": "string", "description": "Optional project ID/name to sink detailed body into."},
+                "agent": {"type": "string", "default": "mcp-agent", "description": "Confirming agent or user."},
+                "title": {"type": "string", "description": "Optional title override."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
         "name": "project_list",
-        "description": "List all Project_XXX directories and the current highest project ID.",
+        "description": "List all Project_XXX / ProjectXXX directories and the current highest project ID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -229,6 +281,32 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         cmd = ["exp", "update", str(args["exp_id"]), "--note", str(args["note"])]
         if args.get("agent"):
             cmd.extend(["--agent", str(args["agent"])])
+        return cmd
+
+    if tool_name == "inbox_add":
+        cmd = ["inbox", "add", "--title", str(args["title"])]
+        for tag in args.get("tags") or []:
+            cmd.extend(["--tag", str(tag)])
+        for field in ("source", "suggestion", "phenomenon", "cause", "solution", "criteria", "content"):
+            val = args.get(field)
+            if val:
+                cmd.extend([f"--{field}", str(val)])
+        return cmd
+
+    if tool_name == "inbox_list":
+        cmd = ["inbox", "list"]
+        if args.get("status"):
+            cmd.extend(["--status", str(args["status"])])
+        return cmd
+
+    if tool_name == "inbox_promote":
+        cmd = ["inbox", "promote", str(args["inbox_id"])]
+        if args.get("exp_type"):
+            cmd.extend(["--type", str(args["exp_type"])])
+        for field in ("sink", "agent", "title"):
+            val = args.get(field)
+            if val:
+                cmd.extend([f"--{field}", str(val)])
         return cmd
 
     if tool_name == "project_list":

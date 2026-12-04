@@ -332,6 +332,112 @@ class WorkspaceCliTest(unittest.TestCase):
         finally:
             holder.communicate(timeout=10)
 
+    def test_five_folders_layout_and_mixed_project_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            wb = ws / "00_全局工作台"
+            wb.mkdir()
+            (wb / "全局复利与踩坑日志.md").write_text(LOG, encoding="utf-8")
+            (wb / "全局工作台.md").write_text(BOARD, encoding="utf-8")
+            (wb / "新项目创建SOP.md").write_text(SOP, encoding="utf-8")
+            (wb / "记忆收件箱.md").write_text("# 记忆收件箱\n\n## 当前候选\n", encoding="utf-8")
+            (ws / "AGENTS.md").write_text(AGENTS, encoding="utf-8")
+            (ws / "Project001_历史项目").mkdir()
+            (ws / "Project_002_混合项目").mkdir()
+            cfg = {
+                "lang": "zh",
+                "files": {
+                    "agents": "AGENTS.md",
+                    "board": "00_全局工作台/全局工作台.md",
+                    "log": "00_全局工作台/全局复利与踩坑日志.md",
+                    "sop": "00_全局工作台/新项目创建SOP.md",
+                    "inbox": "00_全局工作台/记忆收件箱.md",
+                },
+                "project": {
+                    "prefix": "Project",
+                    "layout": "five_folders",
+                    "handoff_relpath": "04_复盘沉淀/当前状态与交接.md",
+                    "sink_relpath": "04_复盘沉淀/踩坑与复用经验.md",
+                },
+            }
+            import json
+
+            (ws / "workspace.config.json").write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            listed = self.run_tool("project", "list", root=ws)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("Project001_历史项目", listed.stdout)
+            self.assertIn("Project_002_混合项目", listed.stdout)
+            self.assertIn("P002", listed.stdout)
+
+            created = self.run_tool("project", "new", "兼容验证", "--owner", "antigravity", root=ws)
+            self.assertEqual(created.returncode, 0, created.stderr)
+            p3 = ws / "Project003_兼容验证"
+            self.assertTrue((p3 / "00_项目说明" / "项目说明.md").is_file())
+            self.assertTrue((p3 / "01_输入资料").is_dir())
+            self.assertTrue((p3 / "04_复盘沉淀" / "当前状态与交接.md").is_file())
+
+            handoff = self.run_tool(
+                "handoff", "3",
+                "--agent", "antigravity",
+                "--status", "联调完成",
+                "--done", "验证五目录交接",
+                root=ws,
+            )
+            self.assertEqual(handoff.returncode, 0, handoff.stderr)
+            self.assertIn("验证五目录交接", (p3 / "04_复盘沉淀" / "当前状态与交接.md").read_text(encoding="utf-8"))
+
+            sunk = self.run_tool(
+                "exp", "add",
+                "--title", "五目录下沉验证",
+                "--tag", "compat",
+                "--sink", "003",
+                root=ws,
+            )
+            self.assertEqual(sunk.returncode, 0, sunk.stderr)
+            sink_file = p3 / "04_复盘沉淀" / "踩坑与复用经验.md"
+            self.assertTrue(sink_file.is_file())
+            self.assertIn("EXP-001", sink_file.read_text(encoding="utf-8"))
+
+            up = self.run_tool("exp", "update", "EXP-001", "--note", "下沉追加成功", root=ws)
+            self.assertEqual(up.returncode, 0, up.stderr)
+            self.assertIn("下沉追加成功", sink_file.read_text(encoding="utf-8"))
+
+    def test_inbox_add_list_and_promote_workflow(self) -> None:
+        add_res = self.run_tool(
+            "inbox", "add",
+            "--title", "PS5.1 中文编码坑",
+            "--source", "workbuddy",
+            "--tag", "powershell,encoding",
+            "--phenomenon", "无 BOM 脚本中文路径乱码",
+            "--solution", "保存为 UTF-8 with BOM",
+            "--criteria", "脚本稳定执行",
+        )
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        self.assertIn("INBOX-001", add_res.stdout)
+
+        pending = self.run_tool("inbox", "list", "--status", "pending")
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertIn("INBOX-001", pending.stdout)
+        self.assertIn("PS5.1 中文编码坑", pending.stdout)
+
+        prom = self.run_tool("inbox", "promote", "001", "--agent", "codex")
+        self.assertEqual(prom.returncode, 0, prom.stderr)
+        self.assertIn("EXP-001", prom.stdout)
+
+        log = (self.root / "全局复用与踩坑日志.md").read_text(encoding="utf-8")
+        self.assertIn("EXP-001", log)
+        self.assertIn("PS5.1 中文编码坑", log)
+        self.assertIn("#powershell", log)
+
+        inbox_text = (self.root / "记忆收件箱.md").read_text(encoding="utf-8")
+        self.assertIn("已提升（EXP-001", inbox_text)
+
+        dup = self.run_tool("inbox", "promote", "INBOX-001")
+        self.assertEqual(dup.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,9 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | --- | --- |
 | First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
 | Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
-| After verifying a fix or reusable pattern | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
+| Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
+| Reviewing staged inbox candidates or promoting one to `EXP-XXX` | `inbox list --status pending`, then `inbox promote INBOX-001 --agent "<agent>"` |
+| After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
 | Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
 | Finishing a phase or handing off to another agent | `handoff <id> --agent "<name>" --status "..." --done "..." --evidence "..." --todo "..."` |
@@ -39,10 +41,11 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 ## Operating Rules
 
 1. Always read/write shared memory through `workspace_tool.py` so cross-process locking (`msvcrt`/`fcntl`) prevents concurrent Markdown corruption and ID collisions.
-2. Prefer `exp update` over creating duplicate entries for the same root cause.
-3. For project-specific troubleshooting details, pass `--sink <project-id>` to keep the global index compact.
-4. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
-5. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
+2. Prefer `inbox add` for unconfirmed findings and `inbox promote` after review; prefer `exp update` over creating duplicate entries for the same root cause.
+3. Supports both compact (`Project_XXX_`) and configurable five-folder (`ProjectXXX_`) layouts via `workspace.config.json`.
+4. For project-specific troubleshooting details, pass `--sink <project-id>` to keep the global index compact.
+5. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
+6. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
 
 ## Quick Command Reference
 
@@ -55,6 +58,9 @@ python scripts/workspace_tool.py exp search --list-tags
 python scripts/workspace_tool.py exp get EXP-001
 python scripts/workspace_tool.py exp add --title "Non-root bind mount EACCES" --tag "docker,linux" --phenomenon "..." --cause "..." --solution "..." --criteria "..." --agent "claude-code"
 python scripts/workspace_tool.py exp update EXP-001 --note "Verified on Ubuntu 24.04" --agent "codex"
+python scripts/workspace_tool.py inbox add --title "Candidate pitfall" --source "antigravity" --tag "windows" --solution "..."
+python scripts/workspace_tool.py inbox list --status pending
+python scripts/workspace_tool.py inbox promote INBOX-001 --agent "user"
 python scripts/workspace_tool.py project new "ApiGateway" --owner "codex"
 python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
 python scripts/workspace_tool.py guard

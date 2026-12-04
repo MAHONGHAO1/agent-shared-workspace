@@ -18,6 +18,7 @@
 工具：`python $AGENT_WORKSPACE_ROOT/workspace_tool.py`（所有写操作内置跨进程文件锁）
 
 - 排查问题、用新库、改配置前：`exp search "关键词"` 或 `exp search --tag 标签`，命中后 `exp get EXP-编号`
+- 发现待确认的新坑或偏好：`inbox add --title ... --source codex --tag "标签1,标签2" ...` 暂存收件箱（确认后用 `inbox promote INBOX-XXX` 提升）
 - 解决坑或验证新方法后：`exp add --title ... --tag "标签1,标签2" --phenomenon ... --cause ... --solution ... --criteria ...`
 - 同一问题有新证据：`exp update EXP-编号 --note "..."`，不另开条目
 - 阶段完成或交接：`handoff <编号> --agent codex --status ... --done ... --evidence ... --todo ...`
@@ -36,6 +37,7 @@ Workspace root: `$AGENT_WORKSPACE_ROOT` (falls back to cwd).
 CLI: `python $AGENT_WORKSPACE_ROOT/workspace_tool.py` (cross-process lock built in)
 
 - Before debugging or adopting a new dependency: `exp search "keyword"` (or `--tag <tag>`), then `exp get EXP-123`
+- Stage unconfirmed candidate lessons: `inbox add --title ... --source claude-code --tag "t1,t2" ...` (promote later with `inbox promote INBOX-123`)
 - After solving a problem: `exp add --title ... --tag "t1,t2" --phenomenon ... --cause ... --solution ... --criteria ...`
 - Same problem, new evidence: `exp update EXP-123 --note "..."`
 - Phase done: `handoff <id> --agent claude-code --status ... --done ... --evidence ... --todo ...`
