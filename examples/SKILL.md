@@ -23,7 +23,10 @@ description: >-
 | --- | --- |
 | 初始化新工作空间 | `init --lang zh`（英文骨架传 `--lang en`） |
 | 排查问题、用新库、改配置前 | `exp search "关键词"` / `exp search --tag 标签`，命中后 `exp get EXP-编号` |
-| 解决了坑、验证了新做法 | `exp add --title ... --tag "t1,t2" --phenomenon ... --cause ... --solution ... --criteria ...` |
+| 暂存待确认的经验候选（两阶段治理） | `inbox add --title ... --source "<agent>" --tag "t1,t2" --phenomenon ... --cause ... --solution ...` |
+| 查看、提升或驳回收件箱候选 | `inbox list --status pending`，确认后 `inbox promote INBOX-001` 或 `inbox dismiss INBOX-001 --reason "..."` |
+| 一键体检工作区健康状态 | `doctor`（或 `doctor --strict`） |
+| 明确验证并写入全局经验 | `exp add --title ... --tag "t1,t2" --phenomenon ... --cause ... --solution ... --criteria ...` |
 | 同一问题有新证据 | `exp update EXP-编号 --note "新证据"`，不另开条目 |
 | 阶段完成 / 暂停 / 换 Agent | `handoff <编号> --agent ... --status ... --done ... --evidence ... --todo ...` |
 | 新建项目 | `project new "名称" --owner "agent"`，不手动建目录 |
@@ -47,6 +50,11 @@ python src/workspace_tool.py exp search --list-tags
 python src/workspace_tool.py exp get EXP-001
 python src/workspace_tool.py exp add --title "..." --tag "docker,linux" --phenomenon "..." --cause "..." --solution "..." --criteria "..."
 python src/workspace_tool.py exp update EXP-001 --note "..."
+python src/workspace_tool.py inbox add --title "..." --source "antigravity" --tag "windows" --solution "..."
+python src/workspace_tool.py inbox list --status pending
+python src/workspace_tool.py inbox promote INBOX-001 --agent "user"
+python src/workspace_tool.py inbox dismiss INBOX-002 --reason "一次性问题"
+python src/workspace_tool.py doctor
 python src/workspace_tool.py handoff 001 --agent codex --status "..." --done "..." --evidence "..." --todo "..."
 python src/workspace_tool.py project new "项目名称" --owner codex
 python src/workspace_tool.py guard

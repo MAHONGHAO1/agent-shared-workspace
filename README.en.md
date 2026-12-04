@@ -154,36 +154,43 @@ agent-workspace commit -m "docs: initialize workspace and log EXP-001"
 
 | Command | Purpose |
 | --- | --- |
-| `--version` | Print the CLI version (on main; not yet in PyPI 0.1.0) |
+| `--version` | Print the CLI version (included from `0.2.0`) |
 | `init [--lang zh\|en] [--no-git]` | Idempotently scaffold docs, `workspace.config.json`, `.gitignore`, and Git |
 | `status [--guard]` | Show active projects and Git status; `--guard` exits with code 1 if dirty |
 | `guard` | Lightweight dirty-tree check (exit 0 when clean, exit 1 when dirty) |
+| `doctor [--strict]` | Read-only health check for config, core docs, EXP consistency, inbox backlog, duplicate project IDs, and `.workspace.lock` guard |
 | `exp search [query] [--tag t] [--list-tags]` | Search experiences by keyword/tag or list all tags with counts |
 | `exp get EXP-001` | Inspect index metadata and full entry body (or sink path) |
 | `exp add --title ... [--tag a,b] [--sink 001]` | Append a new experience with auto-incremented ID and index update |
 | `exp update EXP-001 --note ...` | Append new evidence to an existing experience instead of duplicating |
-| `project list` | List all `Project_XXX_*` directories and highest ID |
-| `project new <name> --owner <agent>` | Create a project directory, README, handoff file, and register it |
-| `project update <id> --status ...` | Sync status to both project README and workspace board |
-| `handoff <id> --agent ... --status ... --done ...` | Append a handoff record and atomically update README and board |
+| `inbox add --title ... [--source ...] [--tag ...]` | Stage an unconfirmed candidate lesson in `INBOX.md` / `记忆收件箱.md` (`INBOX-XXX`) |
+| `inbox list [--status pending\|promoted\|all]` | List staged inbox candidates filtered by status |
+| `inbox promote <INBOX-ID> [--sink ...]` | Atomically promote a confirmed inbox item into a formal `EXP-XXX` entry |
+| `inbox dismiss <INBOX-ID> [--reason ...]` | Dismiss/archive a low-value or obsolete inbox item while keeping audit trail |
+| `project list` | List all `Project_XXX_*` and `ProjectXXX_*` directories and highest ID |
+| `project new <name> --owner <agent>` | Create a project directory (supports `compact` or `five_folders` layout), initialize docs, and register it |
+| `project update <id> --status ...` | Sync status to both project metadata and workspace board |
+| `handoff <id> --agent ... --status ... --done ...` | Append a handoff record and atomically update project metadata and board |
 | `commit -m <message>` | Stage and commit workspace changes (automatically excludes `.workspace.lock`) |
 
 ## Built-in Safeguards
 
-- **Cross-process Reentrant File Lock**: All write commands acquire `.workspace.lock` using `msvcrt.locking` on Windows and `fcntl.flock` on Linux/macOS. Concurrent agents serialize cleanly with zero ID collisions or torn Markdown. Timeout defaults to 10s (`AGENT_WORKSPACE_LOCK_TIMEOUT` to override).
+- **Cross-process Reentrant File Lock**: All write commands (`init`, `exp`, `inbox`, `project`, `handoff`, `commit`) acquire `.workspace.lock` using `msvcrt.locking` on Windows and `fcntl.flock` on Linux/macOS. Concurrent agents serialize cleanly with zero ID collisions or torn Markdown. Timeout defaults to 10s (`AGENT_WORKSPACE_LOCK_TIMEOUT` to override).
+- **Two-stage Memory Inbox & Health Check (`inbox` + `doctor`)**: Agents stage unconfirmed findings via `inbox add`, review and promote (`inbox promote`) or dismiss (`inbox dismiss`), and run `doctor` to catch index drift, backlog buildup, or missing lock ignores.
+- **Configurable Layout (`workspace.config.json`)**: Customize filenames (`files.inbox`, `files.index`, etc.) and project structure (`project.prefix`, `project.layout: "compact" | "five_folders"`, `handoff_relpath`, `sink_relpath`).
 - **Dirty-Tree Guard**: `guard` and `status --guard` return exit code `1` whenever uncommitted edits remain, suitable for shell hooks or end-of-session checks.
-- **Configurable Filenames**: `init --lang en` writes `WORKSPACE.md` / `EXPERIENCES.md` / `NEW_PROJECT_SOP.md` and saves the mapping in `workspace.config.json`.
 
 ## Wiring Into Your Agents
 
-Copy the short snippets from [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md) into each agent's native instruction file:
+Copy the short snippets from [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md) into each agent's native instruction file (or attach `agent-workspace-mcp`):
 
 | Agent | Entry File |
 | --- | --- |
 | Codex | `~/.codex/AGENTS.md` |
 | Claude Code | `~/.claude/CLAUDE.md` |
 | DeepSeek Harness | `~/.dsh/AGENTS.md` |
-| Antigravity | `<workspace>/.agents/skills/shared-workspace/SKILL.md` (see [`examples/SKILL.md`](examples/SKILL.md)) |
+| Antigravity | `~/.gemini/config/GEMINI.md` or `<workspace>/.agents/skills/shared-workspace/SKILL.md` |
+| WorkBuddy | `~/.workbuddy/MEMORY.md` + `~/.workbuddy/mcp.json` |
 
 Keep agent entry files thin (commands & triggers only). Do not paste full workspace docs into every system prompt.
 
@@ -206,7 +213,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-**15 Python end-to-end tests + 3 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, and a full **MCP stdio JSON-RPC lifecycle test**.
+**18 Python unittest end-to-end tests (21 with pytest) + 3 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test**.
 
 ## License
 
