@@ -213,7 +213,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-**19 Python end-to-end tests + 3 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test**.
+**18 Python unittest end-to-end tests (21 with pytest) + 3 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test**.
 
 ## License
 

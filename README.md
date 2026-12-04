@@ -242,7 +242,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-仓库内置 **19 项 Python 端到端测试 + 3 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
+仓库内置 **18 项 Python unittest 端到端测试（`pytest` 共 21 项）+ 3 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
 - `init` 中英文骨架初始化与幂等性
 - `exp add / update / search / --tag / --list-tags`
 - `inbox add / list / promote / dismiss` 两阶段治理与重入锁验证
