@@ -182,36 +182,44 @@ your-workspace/
 
 | 命令 | 作用 |
 | --- | --- |
-| `--version` | 打印 CLI 版本（main 分支已支持；PyPI 0.1.0 尚未包含） |
+| `--version` | 打印 CLI 版本（`0.2.0` 起内置） |
 | `init [--lang zh\|en] [--no-git]` | 幂等初始化骨架文档、配置文件、`.gitignore` 与 Git（不覆盖已有文件） |
 | `status [--guard]` | 查看进行中项目与 Git 状态；加 `--guard` 在有未提交改动时返回退出码 1 |
 | `guard` | 轻量未提交巡检：干净返回 0，有未提交改动打印提醒并返回 1 |
+| `doctor [--strict]` | 只读全面体检：配置文件、核心文档、`EXP` 计数与正文一致性、收件箱积压、项目重号与 `.workspace.lock` 忽略保护 |
 | `exp search [关键词] [--tag 标签] [--list-tags]` | 按关键词、标签或组合检索经验，或列出全部标签统计 |
 | `exp get EXP-001` | 查看指定经验的索引与正文详情（已下沉条目会提示目标路径） |
-| `exp add --title ... [--tag a,b] [--sink P001]` | 沉淀新经验，自动分配连续编号、更新计数与索引（支持下沉到项目 docs） |
+| `exp add --title ... [--tag a,b] [--sink P001]` | 沉淀新经验，自动分配连续编号、更新计数与索引（支持下沉到项目文档） |
 | `exp update EXP-001 --note ...` | 为已有经验追加新证据（同一问题不重复开条） |
-| `project list` | 列出工作空间下所有项目及最大编号 |
-| `project new <名称> --owner <agent>` | 按 SOP 建目录、生成 README 与交接文件，并自动登记 |
-| `project update <编号> --status ...` | 同步更新项目 README 与全局登记表状态 |
-| `handoff <编号> --agent ... --status ... --done ...` | 写入结构化交接，并原子同步 README 与登记表 |
+| `inbox add --title ... [--source ...] [--tag ...]` | 两阶段缓冲：暂存待确认候选经验到 `记忆收件箱.md`（生成 `INBOX-XXX`） |
+| `inbox list [--status pending\|promoted\|all]` | 按状态筛选并列出收件箱候选条目 |
+| `inbox promote <INBOX-ID> [--sink ...]` | 将确认的收件箱条目原子提升为正式 `EXP-XXX` 并回写状态 |
+| `inbox dismiss <INBOX-ID> [--reason ...]` | 驳回/归档低价值或过期候选（保留审计状态，不静默删除） |
+| `project list` | 列出工作空间下所有 `Project_XXX_` / `ProjectXXX_` 项目及最大编号 |
+| `project new <名称> --owner <agent>` | 按配置模板（默认 `compact` 或 `five_folders`）建目录并自动登记 |
+| `project update <编号> --status ...` | 同步更新项目说明与全局登记表状态 |
+| `handoff <编号> --agent ... --status ... --done ...` | 写入结构化交接，并原子同步项目文档与登记表 |
 | `commit -m <说明>` | 暂存并提交工作空间改动（自动排除临时锁文件 `.workspace.lock`） |
 
 ## 核心可靠性机制
 
-1. **跨进程可重入文件锁（零外部依赖）**：所有写操作（`init` / `exp add` / `exp update` / `project new` / `project update` / `handoff` / `commit`）统一获取 `.workspace.lock` 排他锁（Windows 用 `msvcrt.locking`，Linux/macOS 用 `fcntl.flock`）。多 Agent 并发写自动排队串行，杜绝编号碰撞和 Markdown 撕裂；超时默认 10s（可通过 `AGENT_WORKSPACE_LOCK_TIMEOUT` 调整），且同进程嵌套调用可重入不死锁。
-2. **脏工作树守卫（`guard` / `status --guard`）**：配合 shell hook 或 Agent 收尾约定，防止改完忘记 `commit`。
-3. **标签不破坏原表格**：`--tag` 以 `#tag` 形式写入标题与正文元数据，保持原有 5 列 Markdown 表格完全向后兼容，人工 `grep` 同样直接命中。
+1. **跨进程可重入文件锁（零外部依赖）**：所有写操作（`init` / `exp add` / `exp update` / `inbox add` / `inbox promote` / `inbox dismiss` / `project new` / `project update` / `handoff` / `commit`）统一获取 `.workspace.lock` 排他锁（Windows 用 `msvcrt.locking`，Linux/macOS 用 `fcntl.flock`）。多 Agent 并发写自动排队串行，杜绝编号碰撞和 Markdown 撕裂；超时默认 10s（可通过 `AGENT_WORKSPACE_LOCK_TIMEOUT` 调整），且同进程嵌套调用可重入不死锁。
+2. **两阶段记忆防污染（`inbox`）与体检（`doctor`）**：Agent 默认把未充分验证的发现先用 `inbox add` 放入收件箱，人确认后再 `inbox promote` 转正或 `inbox dismiss` 驳回；`doctor` 一键巡检索引一致性与收件箱积压。
+3. **可配置目录模板（`workspace.config.json`）**：支持 `project.prefix`（`Project_` 或 `Project`）、`project.layout`（`compact` 或 `five_folders` 五目录标准结构）以及自定义 `handoff_relpath` / `sink_relpath` / `files.inbox`。
+4. **脏工作树守卫（`guard` / `status --guard`）**：配合 shell hook 或 Agent 收尾约定，防止改完忘记 `commit`。
+5. **标签不破坏原表格**：`--tag` 以 `#tag` 形式写入标题与正文元数据，保持原有 5 列 Markdown 表格完全向后兼容，人工 `grep` 同样直接命中。
 
 ## 接入各 Agent
 
-把 [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md) 里的短约定贴进各 Agent 的原生入口：
+把 [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md) 里的短约定贴进各 Agent 的原生入口（或直接挂载 `agent-workspace-mcp` stdio 服务）：
 
 | Agent | 启动入口 |
 | --- | --- |
 | Codex | `~/.codex/AGENTS.md` |
 | Claude Code | `~/.claude/CLAUDE.md` |
 | DeepSeek Harness | `~/.dsh/AGENTS.md` |
-| Antigravity | `<workspace>/.agents/skills/shared-workspace/SKILL.md`（见 [`examples/SKILL.md`](examples/SKILL.md)） |
+| Antigravity | `~/.gemini/config/GEMINI.md` 或 `<workspace>/.agents/skills/shared-workspace/SKILL.md` |
+| WorkBuddy | `~/.workbuddy/MEMORY.md` + `~/.workbuddy/mcp.json` |
 
 > 原则：各 Agent 入口只放**什么时候调用哪个命令**的薄指针，不要把全局长文档整份塞进系统提示词，避免每轮开局白耗几千 token。
 
@@ -234,10 +242,11 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-仓库内置 **15 项 Python 端到端测试 + 3 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
+仓库内置 **19 项 Python 端到端测试 + 3 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
 - `init` 中英文骨架初始化与幂等性
 - `exp add / update / search / --tag / --list-tags`
-- `project new / handoff / status / guard / commit`
+- `inbox add / list / promote / dismiss` 两阶段治理与重入锁验证
+- `project new / handoff / status / guard / doctor / commit`（含 `five_folders` 与混合项目前缀兼容）
 - **8 进程真实并发写压测**（验证文件锁串行化与编号连续无损）
 - **锁持有超时退出验证**
 - **MCP stdio JSON-RPC 全生命周期测试**（`initialize` / `tools/list` / `tools/call`）与多渠道清单同步校验

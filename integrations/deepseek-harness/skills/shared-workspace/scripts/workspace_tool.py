@@ -28,7 +28,7 @@ else:
 DEFAULT_WORKSPACE_ROOT: Path | None = None
 
 # Keep this in sync with pyproject.toml; tests/test_cli_copies.py checks it.
-CLI_VERSION = "0.1.0"
+CLI_VERSION = "0.2.0"
 
 
 def cli_version() -> str:
@@ -801,7 +801,13 @@ def _parse_inbox_sections(content: str) -> list[dict[str, str]]:
         status_raw = status_match.group(1).strip() if status_match else "待巡检"
         if "已提升" in status_raw or "promoted" in status_raw.lower():
             status_kind = "promoted"
-        elif "已合并" in status_raw or "已降级" in status_raw or "已删除" in status_raw:
+        elif (
+            "已合并" in status_raw
+            or "已降级" in status_raw
+            or "已删除" in status_raw
+            or "已驳回" in status_raw
+            or "dismissed" in status_raw.lower()
+        ):
             status_kind = "closed"
         else:
             status_kind = "pending"
@@ -946,6 +952,9 @@ def cmd_inbox_promote(
         if target["status_kind"] == "promoted":
             print(f"错误: {norm_id} 已提升（{target['status_raw']}），跳过重复提升。", file=sys.stderr)
             sys.exit(1)
+        if target["status_kind"] == "closed":
+            print(f"错误: {norm_id} 已关闭/驳回（{target['status_raw']}），无法提升。", file=sys.stderr)
+            sys.exit(1)
 
         block = target["block"]
         raw_title = re.sub(rf"^##\s+{re.escape(norm_id)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)", "", target["header"]).strip()
@@ -996,6 +1005,47 @@ def cmd_inbox_promote(
 
     print(f"成功将 {norm_id} 提升为正式经验: {exp_id}")
     return exp_id
+
+
+def cmd_inbox_dismiss(inbox_id: str, reason: str = "") -> None:
+    norm_id = _normalize_inbox_id(inbox_id)
+    if not GLOBAL_INBOX.exists():
+        print(f"错误: 找不到收件箱文件 {GLOBAL_INBOX}", file=sys.stderr)
+        sys.exit(1)
+
+    with WorkspaceLock():
+        content = read_text(GLOBAL_INBOX)
+        items = _parse_inbox_sections(content)
+        target = next((it for it in items if it["id"] == norm_id), None)
+        if not target:
+            print(f"错误: 在收件箱中找不到条目 {norm_id}", file=sys.stderr)
+            sys.exit(1)
+        if target["status_kind"] != "pending":
+            print(f"错误: {norm_id} 当前状态为「{target['status_raw']}」，仅待巡检条目可驳回。", file=sys.stderr)
+            sys.exit(1)
+
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        reason_clean = reason.strip()
+        suffix = f"：{reason_clean}" if reason_clean else ""
+        new_status_line = f"处理状态：已驳回（{today}{suffix}）"
+        block = target["block"]
+        if re.search(r"^(?:处理状态|Status)[：:].*$", block, re.MULTILINE):
+            updated_block = re.sub(
+                r"^(?:处理状态|Status)[：:].*$",
+                new_status_line,
+                block,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            updated_block = block.rstrip() + f"\n{new_status_line}"
+
+        start = int(target["start"])
+        end = int(target["end"])
+        new_content = content[:start] + updated_block + "\n" + content[end:].lstrip("\n")
+        write_text(GLOBAL_INBOX, new_content.rstrip() + "\n")
+
+    print(f"已驳回收件箱条目: {norm_id}（{new_status_line}）")
 
 
 # -------------------------------------------------------------
@@ -1318,6 +1368,152 @@ def cmd_commit(msg: str) -> None:
         print(commit_res.stdout.strip())
 
 
+def cmd_doctor(strict: bool = False) -> None:
+    """Run read-only workspace health checks across config, EXP log, inbox, projects, and Git."""
+    print(f"=== Workspace 健康体检 ({WORKSPACE_ROOT}) ===")
+    errors = 0
+    warnings = 0
+
+    def ok(msg: str) -> None:
+        print(f"[OK]    {msg}")
+
+    def warn(msg: str) -> None:
+        nonlocal warnings
+        warnings += 1
+        print(f"[WARN]  {msg}")
+
+    def err(msg: str) -> None:
+        nonlocal errors
+        errors += 1
+        print(f"[ERROR] {msg}")
+
+    # 1. Config check
+    cfg_path = WORKSPACE_ROOT / CONFIG_FILENAME
+    if cfg_path.is_file():
+        try:
+            json.loads(read_text(cfg_path))
+            ok(
+                f"配置文件有效: {CONFIG_FILENAME} "
+                f"(lang={WORKSPACE_LANG}, prefix={WORKSPACE_PROJECT['prefix']}, layout={WORKSPACE_PROJECT['layout']})"
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            err(f"配置文件解析失败: {cfg_path} ({exc})")
+    else:
+        warn(f"缺少 {CONFIG_FILENAME}，当前使用自动探测布局。")
+
+    # 2. Core files check
+    for label, path in (
+        ("规则入口", AGENTS_FILE),
+        ("全局工作台", GLOBAL_BOARD),
+        ("经验日志", GLOBAL_LOG),
+        ("建项SOP", SOP_FILE),
+    ):
+        if path.is_file():
+            ok(f"{label}存在: {path.name}")
+        else:
+            err(f"缺少核心文档 ({label}): {path}")
+
+    if GLOBAL_INBOX.is_file():
+        ok(f"记忆收件箱存在: {GLOBAL_INBOX.name}")
+    else:
+        warn(f"未找到记忆收件箱 ({GLOBAL_INBOX.name})，首次 inbox add 时将自动创建。")
+
+    # 3. EXP log consistency
+    if GLOBAL_LOG.is_file():
+        log_text = read_text(GLOBAL_LOG)
+        m_cnt = re.search(r"### 现行条目（(\d+)\s*条）|### Active Entries \((\d+)\)", log_text)
+        declared_count = int(m_cnt.group(1) or m_cnt.group(2)) if m_cnt else None
+
+        row_ids: list[str] = []
+        non_sunk_ids: list[str] = []
+        for line in log_text.splitlines():
+            m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
+            if m_row:
+                eid = m_row.group(1).upper()
+                row_ids.append(eid)
+                parts = [p.strip() for p in line.split("|")]
+                loc = parts[5] if len(parts) >= 6 else ""
+                if "下沉" not in loc and "sunk" not in loc.lower():
+                    non_sunk_ids.append(eid)
+
+        if declared_count is None:
+            warn("经验日志未找到现行条目计数标题。")
+        elif declared_count != len(row_ids):
+            err(f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(row_ids)} 行。")
+        else:
+            ok(f"经验索引计数一致: 共 {len(row_ids)} 条 EXP。")
+
+        seen_ids: set[str] = set()
+        dup_ids: set[str] = set()
+        for eid in row_ids:
+            if eid in seen_ids:
+                dup_ids.add(eid)
+            seen_ids.add(eid)
+        if dup_ids:
+            err(f"发现重复 EXP 编号: {', '.join(sorted(dup_ids))}")
+
+        missing_bodies = [
+            eid
+            for eid in non_sunk_ids
+            if not re.search(rf"^###?\s+{re.escape(eid)}\b", log_text, re.MULTILINE)
+        ]
+        if missing_bodies:
+            err(f"以下非下沉 EXP 缺少正文段落: {', '.join(missing_bodies)}")
+        elif row_ids:
+            ok("所有非下沉 EXP 均有对应正文段落。")
+
+    # 4. Inbox backlog
+    if GLOBAL_INBOX.is_file():
+        items = _parse_inbox_sections(read_text(GLOBAL_INBOX))
+        pending_items = [it for it in items if it["status_kind"] == "pending"]
+        if pending_items:
+            warn(
+                f"记忆收件箱有 {len(pending_items)} 条待巡检候选（"
+                + ", ".join(it["id"] for it in pending_items[:5])
+                + ("..." if len(pending_items) > 5 else "")
+                + "）；请及时 inbox promote 或 inbox dismiss。"
+            )
+        else:
+            ok(f"记忆收件箱无积压待巡检条目（总条目 {len(items)} 条）。")
+
+    # 5. Project numbering
+    proj_counts: dict[int, list[str]] = {}
+    if WORKSPACE_ROOT.exists():
+        for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda x: x.name):
+            if entry.is_dir():
+                pm = PROJECT_DIR_RE.match(entry.name)
+                if pm:
+                    pid = int(pm.group(1))
+                    proj_counts.setdefault(pid, []).append(entry.name)
+    total_projs = sum(len(v) for v in proj_counts.values())
+    max_pid = max(proj_counts.keys(), default=0)
+    dup_projs = {pid: names for pid, names in proj_counts.items() if len(names) > 1}
+    if dup_projs:
+        dup_desc = "; ".join(f"P{pid:03d}({len(names)})" for pid, names in sorted(dup_projs.items()))
+        warn(f"共 {total_projs} 个项目（最大 P{max_pid:03d}），存在重复编号: {dup_desc}")
+    else:
+        ok(f"共 {total_projs} 个项目，编号连续唯一（最大 P{max_pid:03d}）。")
+
+    # 6. Git & lock safety
+    is_repo, dirty_lines, git_err = get_dirty_files()
+    if not is_repo:
+        warn(f"未检测到 Git 仓库: {git_err}")
+    elif dirty_lines:
+        warn(f"Git 工作树有 {len(dirty_lines)} 项未提交改动。")
+    else:
+        ok("Git 工作树干净，无未提交改动。")
+
+    gi_path = WORKSPACE_ROOT / ".gitignore"
+    if gi_path.is_file() and LOCK_FILENAME in read_text(gi_path).splitlines():
+        ok(f"{LOCK_FILENAME} 已受 .gitignore 保护。")
+    else:
+        warn(f".gitignore 未包含 {LOCK_FILENAME}。")
+
+    print(f"\n体检完成: {errors} error(s), {warnings} warning(s).")
+    if errors > 0 or (strict and warnings > 0):
+        sys.exit(1)
+
+
 # -------------------------------------------------------------
 # Main CLI Router
 # -------------------------------------------------------------
@@ -1395,6 +1591,10 @@ def main() -> None:
     inbox_promote_p.add_argument("--agent", default="Agent", help="提升确认主体")
     inbox_promote_p.add_argument("--title", default=None, help="可选覆盖标题")
 
+    inbox_dismiss_p = inbox_sub.add_parser("dismiss", help="驳回/归档收件箱中的低价值或过期候选")
+    inbox_dismiss_p.add_argument("inbox_id", help="收件箱编号，如 INBOX-001 或 001")
+    inbox_dismiss_p.add_argument("--reason", default="", help="驳回或归档原因")
+
     # --- project ---
     proj_parser = subparsers.add_parser("project", help="项目管理与 SOP 建项")
     proj_sub = proj_parser.add_subparsers(dest="proj_command")
@@ -1418,10 +1618,12 @@ def main() -> None:
     handoff_parser.add_argument("--evidence", default="", help="关键证据路径或核验证明")
     handoff_parser.add_argument("--todo", default="", help="未完成与下一步计划")
 
-    # --- status, guard & commit ---
+    # --- status, guard, doctor & commit ---
     status_p = subparsers.add_parser("status", help="查看活跃项目与工作区状态")
     status_p.add_argument("--guard", action="store_true", help="若有未提交改动则打印警告并返回退出码 1")
     subparsers.add_parser("guard", help="巡检工作树是否干净（有未提交改动则返回退出码 1）")
+    doctor_p = subparsers.add_parser("doctor", help="只读全面体检：配置、EXP 一致性、收件箱积压、项目编号与 Git 守卫")
+    doctor_p.add_argument("--strict", action="store_true", help="若存在任何 warning 也返回退出码 1")
     commit_p = subparsers.add_parser("commit", help="提交工作区全局文档与项目变更到本地 Git")
     commit_p.add_argument("-m", "--message", required=True, help="提交日志")
 
@@ -1474,6 +1676,8 @@ def main() -> None:
                     agent=args.agent,
                     title_override=args.title,
                 )
+            elif args.inbox_command == "dismiss":
+                cmd_inbox_dismiss(inbox_id=args.inbox_id, reason=args.reason)
             else:
                 inbox_parser.print_help()
         elif args.command == "project":
@@ -1498,6 +1702,8 @@ def main() -> None:
             cmd_status(guard=args.guard)
         elif args.command == "guard":
             cmd_guard()
+        elif args.command == "doctor":
+            cmd_doctor(strict=args.strict)
         elif args.command == "commit":
             cmd_commit(args.message)
         else:

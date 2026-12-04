@@ -31,7 +31,8 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
 | Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
 | Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
-| Reviewing staged inbox candidates or promoting one to `EXP-XXX` | `inbox list --status pending`, then `inbox promote INBOX-001 --agent "<agent>"` |
+| Reviewing staged inbox candidates (`promote` or `dismiss`) | `inbox list --status pending`, then `inbox promote INBOX-001` or `inbox dismiss INBOX-001 --reason "..."` |
+| Workspace health check (config, EXP consistency, backlog, Git) | `doctor` (or `doctor --strict`) |
 | After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
 | Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
@@ -61,6 +62,8 @@ python scripts/workspace_tool.py exp update EXP-001 --note "Verified on Ubuntu 2
 python scripts/workspace_tool.py inbox add --title "Candidate pitfall" --source "antigravity" --tag "windows" --solution "..."
 python scripts/workspace_tool.py inbox list --status pending
 python scripts/workspace_tool.py inbox promote INBOX-001 --agent "user"
+python scripts/workspace_tool.py inbox dismiss INBOX-002 --reason "one-off"
+python scripts/workspace_tool.py doctor
 python scripts/workspace_tool.py project new "ApiGateway" --owner "codex"
 python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
 python scripts/workspace_tool.py guard

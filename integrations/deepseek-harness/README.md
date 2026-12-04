@@ -23,8 +23,9 @@ python <skill-dir>/scripts/workspace_tool.py init --lang zh   # or --lang en
 
 - Cross-process reentrant file locking (`msvcrt` on Windows / `fcntl` on POSIX)
 - Tagged experience memory (`exp add --tag`, `exp search --tag`, `--list-tags`)
-- Structured multi-agent handoffs synced across handoff doc, project README, and workspace board
-- Dirty working tree guard (`guard` / `status --guard`) and safe Git commits
+- Two-stage memory inbox (`inbox add`, `inbox list`, `inbox promote`, `inbox dismiss`)
+- Workspace health check (`doctor` / `doctor --strict`) and dirty working tree guard (`guard` / `status --guard`)
+- Configurable project layout (`compact` or `five_folders`) and structured multi-agent handoffs synced across handoff doc, project metadata, and workspace board
 
 ## License
 

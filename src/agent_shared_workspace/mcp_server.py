@@ -166,6 +166,30 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "inbox_dismiss",
+        "description": "Dismiss/archive a low-value or obsolete INBOX-XXX candidate while preserving audit history.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["inbox_id"],
+            "properties": {
+                "inbox_id": {"type": "string", "description": "Inbox ID such as INBOX-001 or 001."},
+                "reason": {"type": "string", "default": "", "description": "Reason for dismissing the candidate."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "workspace_doctor",
+        "description": "Run read-only health checks on config, EXP consistency, inbox backlog, project IDs, and Git.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "strict": {"type": "boolean", "default": False, "description": "Fail with isError=true if any warning is found."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
         "name": "project_list",
         "description": "List all Project_XXX / ProjectXXX directories and the current highest project ID.",
         "inputSchema": {
@@ -307,6 +331,18 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
             val = args.get(field)
             if val:
                 cmd.extend([f"--{field}", str(val)])
+        return cmd
+
+    if tool_name == "inbox_dismiss":
+        cmd = ["inbox", "dismiss", str(args["inbox_id"])]
+        if args.get("reason"):
+            cmd.extend(["--reason", str(args["reason"])])
+        return cmd
+
+    if tool_name == "workspace_doctor":
+        cmd = ["doctor"]
+        if args.get("strict"):
+            cmd.append("--strict")
         return cmd
 
     if tool_name == "project_list":

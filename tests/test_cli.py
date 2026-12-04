@@ -438,6 +438,42 @@ class WorkspaceCliTest(unittest.TestCase):
         dup = self.run_tool("inbox", "promote", "INBOX-001")
         self.assertEqual(dup.returncode, 1)
 
+    def test_inbox_dismiss_and_doctor_checks(self) -> None:
+        self.run_tool("inbox", "add", "--title", "一次性临时问题", "--source", "codex")
+        dismissed = self.run_tool("inbox", "dismiss", "001", "--reason", "无跨项目复用价值")
+        self.assertEqual(dismissed.returncode, 0, dismissed.stderr)
+        self.assertIn("已驳回", dismissed.stdout)
+
+        pending = self.run_tool("inbox", "list", "--status", "pending")
+        self.assertNotIn("INBOX-001", pending.stdout)
+
+        # Promoting a dismissed item must fail
+        promote_closed = self.run_tool("inbox", "promote", "INBOX-001")
+        self.assertEqual(promote_closed.returncode, 1)
+
+        # Clean committed workspace passes doctor --strict (after adding .gitignore and committing)
+        self.run_tool("init", "--lang", "zh")
+        self.run_tool("commit", "-m", "clean doctor baseline")
+        doc_ok = self.run_tool("doctor", "--strict")
+        self.assertEqual(doc_ok.returncode, 0, doc_ok.stdout + doc_ok.stderr)
+        self.assertIn("0 error(s), 0 warning(s)", doc_ok.stdout)
+
+        # Duplicate project ID triggers warning -> doctor exits 0, doctor --strict exits 1
+        (self.root / "Project001_Alpha").mkdir()
+        (self.root / "Project_001_Beta").mkdir()
+        doc_warn = self.run_tool("doctor")
+        self.assertEqual(doc_warn.returncode, 0, doc_warn.stdout)
+        self.assertIn("存在重复编号", doc_warn.stdout)
+        doc_strict = self.run_tool("doctor", "--strict")
+        self.assertEqual(doc_strict.returncode, 1)
+
+        # Tampered EXP count triggers error -> doctor exits 1
+        log_file = self.root / "全局复用与踩坑日志.md"
+        log_file.write_text(log_file.read_text(encoding="utf-8").replace("现行条目（0 条）", "现行条目（9 条）"), encoding="utf-8")
+        doc_err = self.run_tool("doctor")
+        self.assertEqual(doc_err.returncode, 1)
+        self.assertIn("经验索引计数不一致", doc_err.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

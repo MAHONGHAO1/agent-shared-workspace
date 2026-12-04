@@ -113,12 +113,36 @@ class McpAndPackagingTest(unittest.TestCase):
                         "method": "tools/call",
                         "params": {"name": "inbox_promote", "arguments": {"inbox_id": "INBOX-001", "agent": "reviewer"}},
                     },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "inbox_add",
+                            "arguments": {"title": "Disposable note", "source": "tester"},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "inbox_dismiss",
+                            "arguments": {"inbox_id": "INBOX-002", "reason": "not reusable"},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 13,
+                        "method": "tools/call",
+                        "params": {"name": "workspace_doctor", "arguments": {}},
+                    },
                 ],
                 ws,
             )
 
             by_id = {r["id"]: r for r in responses}
-            self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+            self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
 
             # initialize
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-shared-workspace")
@@ -128,6 +152,8 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertIn("inbox_add", tool_names)
             self.assertIn("inbox_list", tool_names)
             self.assertIn("inbox_promote", tool_names)
+            self.assertIn("inbox_dismiss", tool_names)
+            self.assertIn("workspace_doctor", tool_names)
             self.assertIn("handoff_record", tool_names)
             self.assertIn("workspace_guard", tool_names)
             # init
@@ -149,6 +175,12 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertIn("Stage via MCP", by_id[9]["result"]["content"][0]["text"])
             self.assertFalse(by_id[10]["result"]["isError"])
             self.assertIn("EXP-002", by_id[10]["result"]["content"][0]["text"])
+            # inbox_dismiss & workspace_doctor
+            self.assertFalse(by_id[11]["result"]["isError"])
+            self.assertFalse(by_id[12]["result"]["isError"])
+            self.assertIn("已驳回", by_id[12]["result"]["content"][0]["text"])
+            self.assertFalse(by_id[13]["result"]["isError"])
+            self.assertIn("0 error(s)", by_id[13]["result"]["content"][0]["text"])
 
     def test_bundled_copies_are_in_sync(self) -> None:
         canonical_tool = (ROOT / "src" / "workspace_tool.py").read_bytes()
