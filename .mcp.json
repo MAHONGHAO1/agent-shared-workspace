@@ -3,11 +3,13 @@
     "agent-shared-workspace": {
       "command": "python",
       "args": [
-        "-m",
-        "agent_shared_workspace.mcp_server"
+        "-c",
+        "import os, pathlib, sys; r = os.environ.get('CLAUDE_PLUGIN_ROOT', ''); [sys.path.insert(0, str(c.resolve())) for c in ([pathlib.Path(r) / 'src'] if r and not r.startswith('${') else []) + [pathlib.Path('src')] if (c / 'agent_shared_workspace').is_dir()]; from agent_shared_workspace.mcp_server import main; main()"
       ],
       "env": {
-        "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}/src"
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT:-.}/src"
       }
     }
   }

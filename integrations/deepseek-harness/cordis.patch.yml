@@ -6,4 +6,4 @@
       config:
         providerName: agent-shared-workspace
         includeDefaultRoots: true
-        bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-agent-shared-workspace/package.json')), 'skills')
+        bundledSkillDir: !!js (() => { const fs = process.getBuiltinModule('node:fs'), path = process.getBuiltinModule('node:path'), url = process.getBuiltinModule('node:url'), mod = process.getBuiltinModule('node:module'); const p = baseUrl instanceof URL || String(baseUrl).startsWith('file:') ? url.fileURLToPath(baseUrl) : path.resolve(String(baseUrl)); const anchor = p.endsWith('/') || p.endsWith('\\') || (fs.existsSync(p) && fs.statSync(p).isDirectory()) ? path.join(p, '__dsh_anchor__.cjs') : p; return path.join(path.dirname(mod.createRequire(anchor).resolve('dsh-agent-shared-workspace/package.json')), 'skills'); })()

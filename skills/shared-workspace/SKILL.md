@@ -20,7 +20,7 @@ This skill ships with a self-contained Python stdlib CLI right next to this file
 python <this-skill-dir>/scripts/workspace_tool.py <command>
 ```
 
-If installed via PyPI / `uvx`, you can also invoke `agent-workspace <command>` directly.
+If installed via PyPI / `uvx`, you can also invoke `agent-workspace <command>` directly (or attach the MCP server via `uvx agent-shared-workspace`).
 
 Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwise the current working directory.
 
@@ -31,7 +31,7 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
 | Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
 | Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
-| Reviewing staged inbox candidates (`promote` or `dismiss`) | `inbox list --status pending`, then `inbox promote INBOX-001` or `inbox dismiss INBOX-001 --reason "..."` |
+| Reviewing staged inbox candidates (`promote` or `dismiss`) | `inbox list --status pending` (or `--status dismissed`), then `inbox promote INBOX-001` or `inbox dismiss INBOX-001 --reason "..."` |
 | Workspace health check (config, EXP consistency, backlog, Git) | `doctor` (or `doctor --strict`) |
 | After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |

@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.MAHONGHAO1/agent-shared-workspace",
-  "description": "Zero-dependency plain-text shared memory hub for multiple coding agents (Markdown SSOT + file locking + Git).",
+  "description": "Shared plain-text memory, experience log, project board, and handoffs for coding agents.",
   "repository": {
     "url": "https://github.com/MAHONGHAO1/agent-shared-workspace",
     "source": "github"
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "agent-shared-workspace",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "transport": {
         "type": "stdio"
       },

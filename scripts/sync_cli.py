@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Keep the standalone CLI copies in sync with the packaged module.
+"""Keep the standalone CLI and skill copies in sync with canonical sources.
 
 The skill and DeepSeek Harness packages ship a standalone ``workspace_tool.py``
-so they can run without installing the package. That copy must stay identical
-to ``src/agent_shared_workspace/cli.py``; this script is the single writer and
+(and ``SKILL.md``) so they can run without installing the Python package. Those
+copies must stay identical to ``src/agent_shared_workspace/cli.py`` and
+``skills/shared-workspace/SKILL.md``; this script is the single writer and
 ``--check`` is the CI guard.
 """
 
@@ -27,28 +28,51 @@ TARGETS = [
     / "workspace_tool.py",
 ]
 
+SKILL_SOURCE = ROOT / "skills" / "shared-workspace" / "SKILL.md"
+SKILL_TARGETS = [
+    ROOT
+    / "integrations"
+    / "deepseek-harness"
+    / "skills"
+    / "shared-workspace"
+    / "SKILL.md",
+]
+
+SYNC_GROUPS: list[tuple[Path, list[Path]]] = [
+    (SOURCE, TARGETS),
+    (SKILL_SOURCE, SKILL_TARGETS),
+]
+
 
 def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(check: bool = False) -> int:
-    source = SOURCE.read_bytes()
     if check:
-        drift = [target for target in TARGETS if not target.exists() or _digest(target) != _digest(SOURCE)]
+        drift: list[tuple[Path, Path]] = []
+        for src, targets in SYNC_GROUPS:
+            src_digest = _digest(src)
+            for target in targets:
+                if not target.exists() or _digest(target) != src_digest:
+                    drift.append((src, target))
         if drift:
-            print("CLI copies are out of sync:")
-            for target in drift:
-                print(f"  {target.relative_to(ROOT)}")
+            print("Bundled copies are out of sync:")
+            for src, target in drift:
+                print(f"  {target.relative_to(ROOT)} (expected match with {src.relative_to(ROOT)})")
             print("Run: python scripts/sync_cli.py")
             return 1
-        print("CLI copies are in sync.")
+        print("CLI and skill copies are in sync.")
         return 0
 
-    for target in TARGETS:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(source)
-    print(f"Synced {len(TARGETS)} CLI copies from {SOURCE.relative_to(ROOT)}.")
+    total = 0
+    for src, targets in SYNC_GROUPS:
+        payload = src.read_bytes()
+        for target in targets:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            total += 1
+    print(f"Synced {total} bundled copies (CLI + SKILL.md).")
     return 0
 
 

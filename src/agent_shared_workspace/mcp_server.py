@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Zero-dependency MCP (Model Context Protocol) stdio server for Agent Shared Workspace.
 
-Implements JSON-RPC 2.0 over stdio using Python's standard library only.
-Delegates every operation to ``workspace_tool`` via subprocess so all commands
+Implements JSON-RPC 2.0 over binary UTF-8 stdio using Python's standard library only,
+supporting both newline-delimited JSON (MCP 2024-11-05+) and Content-Length framing.
+Delegates every operation to ``agent_shared_workspace.cli`` via subprocess so all commands
 share identical CLI semantics and cross-process file locking.
 """
 
@@ -10,15 +11,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import __version__
 
 PROTOCOL_VERSION = "2024-11-05"
 CLI_MODULE = "agent_shared_workspace.cli"
+
+
+class ArgumentValidationError(ValueError):
+    """Raised when tool arguments fail type or required-value validation."""
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -27,7 +34,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "lang": {"type": "string", "enum": ["zh", "en"], "default": "en", "description": "Language for skeleton docs."},
+                "lang": {"type": "string", "enum": ["zh", "en"], "default": "zh", "description": "Language for skeleton docs."},
                 "no_git": {"type": "boolean", "default": False, "description": "Skip git init when true."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
@@ -135,13 +142,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "inbox_list",
-        "description": "List staged memory inbox candidates filtered by status (pending, promoted, or all).",
+        "description": "List staged memory inbox candidates filtered by status (pending, promoted, dismissed/closed, or all).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["pending", "promoted", "all"],
+                    "enum": ["pending", "promoted", "dismissed", "closed", "all"],
                     "default": "all",
                     "description": "Filter by candidate status.",
                 },
@@ -258,16 +265,66 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _req_str(args: dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if val is None:
+        raise ArgumentValidationError(f"Missing or null required argument: '{key}'")
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        raise ArgumentValidationError(f"Argument '{key}' must be a string")
+    text = str(val)
+    if not text.strip():
+        raise ArgumentValidationError(f"Required argument '{key}' cannot be empty")
+    return text
+
+
+def _opt_str(args: dict[str, Any], key: str, default: str = "") -> str:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        raise ArgumentValidationError(f"Argument '{key}' must be a string")
+    return str(val)
+
+
+def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise ArgumentValidationError(f"Argument '{key}' must be a boolean")
+
+
+def _coerce_tags(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [tok.strip() for tok in re.split(r"[,，\s]+", raw.strip()) if tok.strip()]
+    if isinstance(raw, list):
+        out: list[str] = []
+        for item in raw:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ArgumentValidationError("Each item in 'tags' must be a string")
+            out.extend(tok.strip() for tok in re.split(r"[,，\s]+", item.strip()) if tok.strip())
+        return out
+    raise ArgumentValidationError("Argument 'tags' must be an array of strings or a comma-separated string")
+
+
 def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
     if tool_name == "workspace_init":
-        cmd = ["init", "--lang", str(args.get("lang", "en"))]
-        if args.get("no_git"):
+        lang = _opt_str(args, "lang", "").strip().lower() or "zh"
+        if lang not in ("zh", "en"):
+            raise ArgumentValidationError(f"Invalid 'lang': {lang!r} (expected 'zh' or 'en')")
+        cmd = ["init", f"--lang={lang}"]
+        if _opt_bool(args, "no_git", False):
             cmd.append("--no-git")
         return cmd
 
     if tool_name == "workspace_status":
         cmd = ["status"]
-        if args.get("guard"):
+        if _opt_bool(args, "guard", False):
             cmd.append("--guard")
         return cmd
 
@@ -275,73 +332,82 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         return ["guard"]
 
     if tool_name == "exp_search":
+        if _opt_bool(args, "list_tags", False):
+            return ["exp", "search", "--list-tags"]
+        query = _opt_str(args, "query", "").strip()
+        tags = _coerce_tags(args.get("tags"))
         cmd = ["exp", "search"]
-        if args.get("list_tags"):
-            cmd.append("--list-tags")
-            return cmd
-        query = str(args.get("query", "")).strip()
+        for tag in tags:
+            cmd.append(f"--tag={tag}")
         if query:
-            cmd.append(query)
-        for tag in args.get("tags") or []:
-            cmd.extend(["--tag", str(tag)])
+            cmd.extend(["--", query])
         return cmd
 
     if tool_name == "exp_get":
-        return ["exp", "get", str(args["exp_id"])]
+        exp_id = _req_str(args, "exp_id")
+        return ["exp", "get", "--", exp_id]
 
     if tool_name == "exp_add":
-        cmd = ["exp", "add", "--title", str(args["title"])]
-        if args.get("exp_type"):
-            cmd.extend(["--type", str(args["exp_type"])])
-        for tag in args.get("tags") or []:
-            cmd.extend(["--tag", str(tag)])
-        for field in ("phenomenon", "cause", "solution", "criteria", "sink", "agent"):
-            val = args.get(field)
+        title = _req_str(args, "title")
+        exp_type = _opt_str(args, "exp_type", "").strip() or "踩坑+复用方法"
+        agent = _opt_str(args, "agent", "").strip() or "mcp-agent"
+        cmd = ["exp", "add", f"--title={title}", f"--type={exp_type}", f"--agent={agent}"]
+        for tag in _coerce_tags(args.get("tags")):
+            cmd.append(f"--tag={tag}")
+        for field in ("phenomenon", "cause", "solution", "criteria", "sink"):
+            val = _opt_str(args, field, "")
             if val:
-                cmd.extend([f"--{field}", str(val)])
+                cmd.append(f"--{field}={val}")
         return cmd
 
     if tool_name == "exp_update":
-        cmd = ["exp", "update", str(args["exp_id"]), "--note", str(args["note"])]
-        if args.get("agent"):
-            cmd.extend(["--agent", str(args["agent"])])
-        return cmd
+        exp_id = _req_str(args, "exp_id")
+        note = _req_str(args, "note")
+        agent = _opt_str(args, "agent", "").strip() or "mcp-agent"
+        return ["exp", "update", f"--note={note}", f"--agent={agent}", "--", exp_id]
 
     if tool_name == "inbox_add":
-        cmd = ["inbox", "add", "--title", str(args["title"])]
-        for tag in args.get("tags") or []:
-            cmd.extend(["--tag", str(tag)])
-        for field in ("source", "suggestion", "phenomenon", "cause", "solution", "criteria", "content"):
-            val = args.get(field)
+        title = _req_str(args, "title")
+        source = _opt_str(args, "source", "").strip() or "mcp-agent"
+        cmd = ["inbox", "add", f"--title={title}", f"--source={source}"]
+        for tag in _coerce_tags(args.get("tags")):
+            cmd.append(f"--tag={tag}")
+        for field in ("suggestion", "phenomenon", "cause", "solution", "criteria", "content"):
+            val = _opt_str(args, field, "")
             if val:
-                cmd.extend([f"--{field}", str(val)])
+                cmd.append(f"--{field}={val}")
         return cmd
 
     if tool_name == "inbox_list":
-        cmd = ["inbox", "list"]
-        if args.get("status"):
-            cmd.extend(["--status", str(args["status"])])
-        return cmd
+        status = _opt_str(args, "status", "").strip().lower() or "all"
+        if status not in ("pending", "promoted", "dismissed", "closed", "all"):
+            raise ArgumentValidationError(f"Invalid 'status': {status!r}")
+        return ["inbox", "list", f"--status={status}"]
 
     if tool_name == "inbox_promote":
-        cmd = ["inbox", "promote", str(args["inbox_id"])]
-        if args.get("exp_type"):
-            cmd.extend(["--type", str(args["exp_type"])])
-        for field in ("sink", "agent", "title"):
-            val = args.get(field)
+        inbox_id = _req_str(args, "inbox_id")
+        exp_type = _opt_str(args, "exp_type", "").strip() or "踩坑+复用方法"
+        agent = _opt_str(args, "agent", "").strip() or "mcp-agent"
+        cmd = ["inbox", "promote", f"--type={exp_type}", f"--agent={agent}"]
+        for field in ("sink", "title"):
+            val = _opt_str(args, field, "").strip()
             if val:
-                cmd.extend([f"--{field}", str(val)])
+                cmd.append(f"--{field}={val}")
+        cmd.extend(["--", inbox_id])
         return cmd
 
     if tool_name == "inbox_dismiss":
-        cmd = ["inbox", "dismiss", str(args["inbox_id"])]
-        if args.get("reason"):
-            cmd.extend(["--reason", str(args["reason"])])
+        inbox_id = _req_str(args, "inbox_id")
+        reason = _opt_str(args, "reason", "")
+        cmd = ["inbox", "dismiss"]
+        if reason:
+            cmd.append(f"--reason={reason}")
+        cmd.extend(["--", inbox_id])
         return cmd
 
     if tool_name == "workspace_doctor":
         cmd = ["doctor"]
-        if args.get("strict"):
+        if _opt_bool(args, "strict", False):
             cmd.append("--strict")
         return cmd
 
@@ -349,50 +415,57 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         return ["project", "list"]
 
     if tool_name == "project_new":
-        cmd = ["project", "new", str(args["name"])]
-        if args.get("owner"):
-            cmd.extend(["--owner", str(args["owner"])])
-        return cmd
+        name = _req_str(args, "name")
+        owner = _opt_str(args, "owner", "").strip() or "mcp-agent"
+        return ["project", "new", f"--owner={owner}", "--", name]
 
     if tool_name == "project_update":
-        cmd = ["project", "update", str(args["project"]), "--status", str(args["status"])]
-        if args.get("entry"):
-            cmd.extend(["--entry", str(args["entry"])])
+        project = _req_str(args, "project")
+        status = _req_str(args, "status")
+        entry = _opt_str(args, "entry", "").strip()
+        cmd = ["project", "update", f"--status={status}"]
+        if entry:
+            cmd.append(f"--entry={entry}")
+        cmd.extend(["--", project])
         return cmd
 
     if tool_name == "handoff_record":
+        project = _req_str(args, "project")
+        agent = _req_str(args, "agent")
+        status = _req_str(args, "status")
+        done = _req_str(args, "done")
+        evidence = _opt_str(args, "evidence", "")
+        todo = _opt_str(args, "todo", "")
         cmd = [
             "handoff",
-            str(args["project"]),
-            "--agent",
-            str(args["agent"]),
-            "--status",
-            str(args["status"]),
-            "--done",
-            str(args["done"]),
+            f"--agent={agent}",
+            f"--status={status}",
+            f"--done={done}",
         ]
-        if args.get("evidence"):
-            cmd.extend(["--evidence", str(args["evidence"])])
-        if args.get("todo"):
-            cmd.extend(["--todo", str(args["todo"])])
+        if evidence:
+            cmd.append(f"--evidence={evidence}")
+        if todo:
+            cmd.append(f"--todo={todo}")
+        cmd.extend(["--", project])
         return cmd
 
     if tool_name == "workspace_commit":
-        return ["commit", "-m", str(args["message"])]
+        message = _req_str(args, "message")
+        return ["commit", f"--message={message}"]
 
     raise KeyError(f"Unknown tool: {tool_name}")
 
 
 def _invoke_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
     try:
+        ws_override = _opt_str(arguments, "workspace_root", "").strip()
         cli_args = _build_cli_args(tool_name, arguments)
-    except KeyError as exc:
+    except (KeyError, ArgumentValidationError) as exc:
         return f"Invalid arguments for {tool_name}: {exc}", True
 
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    ws_override = arguments.get("workspace_root")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     if ws_override:
-        env["AGENT_WORKSPACE_ROOT"] = str(ws_override)
+        env["AGENT_WORKSPACE_ROOT"] = ws_override
 
     # Ensure package root is importable when executed directly from source tree.
     pkg_parent = str(Path(__file__).resolve().parents[1])
@@ -400,31 +473,67 @@ def _invoke_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
     if pkg_parent not in existing_pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
 
-    proc = subprocess.run(
-        [sys.executable, "-m", CLI_MODULE, *cli_args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", CLI_MODULE, *cli_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return f"Tool '{tool_name}' timed out after {exc.timeout}s.", True
+    except OSError as exc:
+        return f"Failed to execute tool '{tool_name}': {exc}", True
+
     combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part).strip()
     if not combined:
         combined = "(no output)"
     return combined, proc.returncode != 0
 
 
-def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
-    method = request.get("method")
-    req_id = request.get("id")
+def handle_request(request: Any) -> dict[str, Any] | None:
+    if not isinstance(request, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
 
-    # JSON-RPC notifications have no id and must not receive a response.
-    if method == "notifications/initialized" or (req_id is None and str(method).startswith("notifications/")):
+    # JSON-RPC 2.0 notifications omit 'id' and MUST NOT receive a response.
+    if "id" not in request:
         return None
 
+    req_id = request.get("id")
+    method = request.get("method")
+
+    if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+        return None
+
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: 'method' must be a non-empty string"},
+        }
+
+    raw_params = request.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+
     if method == "initialize":
-        client_ver = (request.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION
+        raw_ver = params.get("protocolVersion")
+        client_ver = raw_ver if isinstance(raw_ver, str) and raw_ver else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -445,15 +554,24 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
 
     if method == "tools/call":
-        params = request.get("params") or {}
-        tool_name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        tool_name = params.get("name")
         valid_names = {t["name"] for t in TOOLS}
-        if tool_name not in valid_names:
+        if not isinstance(tool_name, str) or tool_name not in valid_names:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
+            }
+        raw_arguments = params.get("arguments")
+        if raw_arguments is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_arguments, dict):
+            arguments = raw_arguments
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
             }
         text, is_error = _invoke_tool(tool_name, arguments)
         return {
@@ -472,27 +590,109 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def main() -> None:
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
+def _read_rpc_message(instream: BinaryIO) -> tuple[bytes | None, str, str | None] | None:
+    """Read one JSON-RPC message from a binary stream (NDJSON or Content-Length)."""
+    while True:
+        raw_line = instream.readline()
+        if not raw_line:
+            return None
+        stripped = raw_line.strip()
+        if not stripped:
             continue
+
+        lower = stripped.lower()
+        if lower.startswith((b"content-length:", b"content-type:")):
+            content_length: int | None = None
+            header_err: str | None = None
+
+            def _parse_header(line_bytes: bytes) -> None:
+                nonlocal content_length, header_err
+                if line_bytes.lower().startswith(b"content-length:"):
+                    val_part = line_bytes.split(b":", 1)[1].strip()
+                    try:
+                        parsed = int(val_part.decode("ascii"))
+                        if parsed < 0:
+                            header_err = "Negative Content-Length"
+                        else:
+                            content_length = parsed
+                    except (ValueError, UnicodeDecodeError):
+                        header_err = "Invalid Content-Length header"
+
+            _parse_header(stripped)
+            while True:
+                hdr_line = instream.readline()
+                if not hdr_line:
+                    return (None, "content-length", "Unexpected EOF in Content-Length headers")
+                hdr_stripped = hdr_line.strip()
+                if not hdr_stripped:
+                    break
+                _parse_header(hdr_stripped)
+
+            if header_err or content_length is None:
+                return (None, "content-length", header_err or "Missing Content-Length header")
+
+            chunks: list[bytes] = []
+            remaining = content_length
+            while remaining > 0:
+                chunk = instream.read(remaining)
+                if not chunk:
+                    return (None, "content-length", "Truncated Content-Length body")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return (b"".join(chunks), "content-length", None)
+
+        return (stripped, "ndjson", None)
+
+
+def _write_rpc_message(outstream: BinaryIO, response: dict[str, Any], framing: str) -> None:
+    resp_bytes = json.dumps(response, ensure_ascii=False).encode("utf-8")
+    if framing == "content-length":
+        header = f"Content-Length: {len(resp_bytes)}\r\n\r\n".encode("ascii")
+        outstream.write(header + resp_bytes)
+    else:
+        outstream.write(resp_bytes + b"\n")
+    outstream.flush()
+
+
+def serve_streams(instream: BinaryIO, outstream: BinaryIO) -> None:
+    while True:
+        msg = _read_rpc_message(instream)
+        if msg is None:
+            break
+        raw_bytes, framing, read_err = msg
+        if read_err is not None or raw_bytes is None:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {read_err}"},
+            }
+            _write_rpc_message(outstream, err, framing)
+            continue
+
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError as exc:
+            text = raw_bytes.decode("utf-8")
+            payload = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             err = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             }
-            sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            _write_rpc_message(outstream, err, framing)
             continue
 
         response = handle_request(payload)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            _write_rpc_message(outstream, response, framing)
+
+
+def main() -> None:
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    serve_streams(sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":

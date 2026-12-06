@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -9,33 +10,87 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agent_shared_workspace import mcp_server  # noqa: E402
 
 
 class McpAndPackagingTest(unittest.TestCase):
-    def _send_rpc_session(self, requests: list[dict], workspace_root: Path) -> list[dict]:
-        env = dict(os.environ, AGENT_WORKSPACE_ROOT=str(workspace_root), PYTHONIOENCODING="utf-8")
-        src_dir = str(ROOT / "src")
+    def _clean_mcp_env(self, workspace_root: Path) -> dict[str, str]:
+        """Build child env WITHOUT PYTHONIOENCODING / PYTHONUTF8 crutches so real OS pipe encoding is tested."""
+        env = dict(os.environ, AGENT_WORKSPACE_ROOT=str(workspace_root))
+        env.pop("PYTHONIOENCODING", None)
+        env.pop("PYTHONUTF8", None)
+        src_dir = str(SRC_DIR)
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        return env
 
-        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n"
+    def _send_rpc_session(self, requests: list[dict], workspace_root: Path) -> list[dict]:
+        env = self._clean_mcp_env(workspace_root)
+        payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n").encode("utf-8")
         proc = subprocess.run(
             [sys.executable, "-m", "agent_shared_workspace.mcp_server"],
             input=payload,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
             timeout=60,
         )
-        self.assertEqual(proc.returncode, 0, f"MCP server exited non-zero: {proc.stderr}")
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"MCP server exited non-zero: {proc.stderr.decode('utf-8', errors='replace')}",
+        )
+        stdout_text = proc.stdout.decode("utf-8")
         responses = []
-        for line in proc.stdout.splitlines():
+        for line in stdout_text.splitlines():
             line = line.strip()
             if line:
                 responses.append(json.loads(line))
+        return responses
+
+    def _send_content_length_session(self, requests: list[dict], workspace_root: Path) -> list[dict]:
+        env = self._clean_mcp_env(workspace_root)
+        frames: list[bytes] = []
+        for idx, req in enumerate(requests):
+            body = json.dumps(req, ensure_ascii=False).encode("utf-8")
+            extra_hdr = b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" if idx % 2 == 1 else b""
+            header = f"Content-Length: {len(body)}\r\n".encode("ascii") + extra_hdr + b"\r\n"
+            frames.append(header + body)
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent_shared_workspace.mcp_server"],
+            input=b"".join(frames),
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"MCP server exited non-zero: {proc.stderr.decode('utf-8', errors='replace')}",
+        )
+
+        # Parse Content-Length framed responses strictly by UTF-8 byte length
+        stream = io.BytesIO(proc.stdout)
+        responses: list[dict] = []
+        while True:
+            hdr = stream.readline()
+            if not hdr:
+                break
+            if not hdr.strip():
+                continue
+            self.assertTrue(hdr.lower().startswith(b"content-length:"), f"Expected Content-Length header, got {hdr!r}")
+            byte_len = int(hdr.split(b":", 1)[1].strip().decode("ascii"))
+            sep = stream.readline()
+            self.assertEqual(sep, b"\r\n")
+            body = stream.read(byte_len)
+            self.assertEqual(len(body), byte_len)
+            responses.append(json.loads(body.decode("utf-8")))
         return responses
 
     def test_mcp_stdio_full_lifecycle(self) -> None:
@@ -50,6 +105,8 @@ class McpAndPackagingTest(unittest.TestCase):
                         "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test"}},
                     },
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 999}},
+                    {"jsonrpc": "2.0", "method": "custom/unsolicited_notification"},
                     {"jsonrpc": "2.0", "id": 2, "method": "ping"},
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
                     {
@@ -144,9 +201,8 @@ class McpAndPackagingTest(unittest.TestCase):
             by_id = {r["id"]: r for r in responses}
             self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
 
-            # initialize
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-shared-workspace")
-            # tools/list
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.2.1")
             tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
             self.assertIn("exp_add", tool_names)
             self.assertIn("inbox_add", tool_names)
@@ -156,31 +212,184 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertIn("workspace_doctor", tool_names)
             self.assertIn("handoff_record", tool_names)
             self.assertIn("workspace_guard", tool_names)
-            # init
+
             self.assertFalse(by_id[4]["result"]["isError"])
             self.assertTrue((ws / "EXPERIENCES.md").is_file())
-            # exp_add
+            self.assertTrue((ws / "INBOX.md").is_file())
+
             self.assertFalse(by_id[5]["result"]["isError"])
             self.assertIn("EXP-001", by_id[5]["result"]["content"][0]["text"])
-            # exp_search
+
             self.assertFalse(by_id[6]["result"]["isError"])
             self.assertIn("MCP stdio stdout must stay clean", by_id[6]["result"]["content"][0]["text"])
-            # guard detects dirty files (exit code 1 -> isError True)
+
             self.assertTrue(by_id[7]["result"]["isError"])
             self.assertIn("GUARD WARNING", by_id[7]["result"]["content"][0]["text"])
-            # inbox_add -> inbox_list -> inbox_promote
+
             self.assertFalse(by_id[8]["result"]["isError"])
             self.assertIn("INBOX-001", by_id[8]["result"]["content"][0]["text"])
             self.assertFalse(by_id[9]["result"]["isError"])
             self.assertIn("Stage via MCP", by_id[9]["result"]["content"][0]["text"])
             self.assertFalse(by_id[10]["result"]["isError"])
             self.assertIn("EXP-002", by_id[10]["result"]["content"][0]["text"])
-            # inbox_dismiss & workspace_doctor
+
             self.assertFalse(by_id[11]["result"]["isError"])
             self.assertFalse(by_id[12]["result"]["isError"])
             self.assertIn("已驳回", by_id[12]["result"]["content"][0]["text"])
             self.assertFalse(by_id[13]["result"]["isError"])
             self.assertIn("0 error(s)", by_id[13]["result"]["content"][0]["text"])
+
+    def test_mcp_utf8_chinese_content_length_framing_and_arg_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            responses = self._send_content_length_session(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": None,
+                    },
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {
+                        # Omit lang -> must default to 'zh' matching cli.py, and lang: null must not become "None"
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "workspace_init", "arguments": {"lang": None, "no_git": True}},
+                    },
+                    {
+                        # Chinese text + string tags ("docker,中文标签") + null optional fields + hyphen-prefixed values
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "exp_add",
+                            "arguments": {
+                                "title": "--no-localhost 中文管道编码与参数测试",
+                                "tags": "docker,中文标签",
+                                "phenomenon": None,
+                                "cause": "--flag-like-cause",
+                                "solution": "-m safe solution",
+                                "criteria": None,
+                            },
+                        },
+                    },
+                    {
+                        # Search hyphen-prefixed query and string tag
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "exp_search",
+                            "arguments": {"query": "--no-localhost", "tags": "中文标签"},
+                        },
+                    },
+                    {
+                        # Null required argument must return isError=True cleanly
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "exp_add",
+                            "arguments": {"title": None},
+                        },
+                    },
+                    {
+                        # Invalid arguments type -> JSON-RPC -32602
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "exp_get", "arguments": ["bad"]},
+                    },
+                    {
+                        # Invalid params type -> JSON-RPC -32602
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/list",
+                        "params": ["bad"],
+                    },
+                ],
+                ws,
+            )
+
+            by_id = {r["id"]: r for r in responses}
+            self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7})
+
+            # Default lang='zh' created Chinese skeleton docs
+            self.assertFalse(by_id[2]["result"]["isError"])
+            self.assertTrue((ws / "全局复用与踩坑日志.md").is_file())
+            self.assertTrue((ws / "记忆收件箱.md").is_file())
+
+            # Chinese + string tags + null optional fields + hyphen-prefixed values
+            self.assertFalse(by_id[3]["result"]["isError"], by_id[3])
+            log_text = (ws / "全局复用与踩坑日志.md").read_text(encoding="utf-8")
+            self.assertIn("--no-localhost 中文管道编码与参数测试", log_text)
+            self.assertIn("#docker", log_text)
+            self.assertIn("#中文标签", log_text)
+            self.assertNotIn("#d ", log_text)
+            self.assertNotIn("None", log_text)
+            self.assertIn("mcp-agent", log_text)
+            self.assertIn("--flag-like-cause", log_text)
+
+            # Hyphen-prefixed query search matched
+            self.assertFalse(by_id[4]["result"]["isError"], by_id[4])
+            self.assertIn("EXP-001", by_id[4]["result"]["content"][0]["text"])
+
+            # Null required title rejected cleanly
+            self.assertTrue(by_id[5]["result"]["isError"])
+            self.assertIn("title", by_id[5]["result"]["content"][0]["text"])
+
+            # Malformed arguments / params return -32602
+            self.assertEqual(by_id[6]["error"]["code"], -32602)
+            self.assertEqual(by_id[7]["error"]["code"], -32602)
+
+    def test_mcp_protocol_error_handling_and_subprocess_failures(self) -> None:
+        # Non-dict request -> -32600
+        resp_arr = mcp_server.handle_request(["not", "an", "object"])
+        assert resp_arr is not None
+        self.assertEqual(resp_arr["error"]["code"], -32600)
+
+        # Notification without id -> None (never responds)
+        self.assertIsNone(mcp_server.handle_request({"jsonrpc": "2.0", "method": "any/notification"}))
+
+        # Missing method with id -> -32600
+        resp_no_method = mcp_server.handle_request({"jsonrpc": "2.0", "id": 99})
+        assert resp_no_method is not None
+        self.assertEqual(resp_no_method["error"]["code"], -32600)
+
+        # TimeoutExpired and OSError inside _invoke_tool return structured isError=True
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="cli", timeout=60)):
+            text_t, is_err_t = mcp_server._invoke_tool("workspace_guard", {})
+            self.assertTrue(is_err_t)
+            self.assertIn("timed out", text_t)
+
+        with mock.patch("subprocess.run", side_effect=OSError("spawn failed")):
+            text_o, is_err_o = mcp_server._invoke_tool("workspace_guard", {})
+            self.assertTrue(is_err_o)
+            self.assertIn("spawn failed", text_o)
+
+    def test_mcp_json_config_boots_cleanly_without_claude_plugin_root(self) -> None:
+        mcp_cfg = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
+        srv = mcp_cfg["mcpServers"]["agent-shared-workspace"]
+        env = dict(os.environ)
+        env.pop("CLAUDE_PLUGIN_ROOT", None)
+        # Simulate an MCP client that passes unexpanded ${CLAUDE_PLUGIN_ROOT:-.}/src literally
+        for k, v in srv.get("env", {}).items():
+            env[k] = v
+
+        req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+        proc = subprocess.run(
+            [sys.executable, *srv["args"]],
+            cwd=ROOT,
+            input=req.encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        reply = json.loads(proc.stdout.decode("utf-8").strip())
+        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.2.1")
 
     def test_bundled_copies_are_in_sync(self) -> None:
         canonical_tool = (ROOT / "src" / "workspace_tool.py").read_bytes()

@@ -10,6 +10,8 @@
 
 **A dependency-free shared memory hub for multiple coding agents: plain-text Markdown SSOT + concurrency-safe CLI + Git versioning.**
 
+> **Status: Beta (`v0.2.1`).** Zero-dependency local shared memory hardened across Windows and Linux (atomic writes, cross-process file locking, and binary UTF-8 dual-framing MCP stdio). Built for single-machine multi-agent workflows, not multi-tenant cloud sync — see "When Not to Use" below.
+
 ---
 
 ## Why This Exists
@@ -86,7 +88,7 @@ No git clone required — run directly via `uvx`:
   "mcpServers": {
     "agent-shared-workspace": {
       "command": "uvx",
-      "args": ["--from", "agent-shared-workspace", "agent-workspace-mcp"],
+      "args": ["agent-shared-workspace"],
       "env": {
         "AGENT_WORKSPACE_ROOT": "/path/to/your-workspace"
       }
@@ -164,7 +166,7 @@ agent-workspace commit -m "docs: initialize workspace and log EXP-001"
 | `exp add --title ... [--tag a,b] [--sink 001]` | Append a new experience with auto-incremented ID and index update |
 | `exp update EXP-001 --note ...` | Append new evidence to an existing experience instead of duplicating |
 | `inbox add --title ... [--source ...] [--tag ...]` | Stage an unconfirmed candidate lesson in `INBOX.md` / `记忆收件箱.md` (`INBOX-XXX`) |
-| `inbox list [--status pending\|promoted\|all]` | List staged inbox candidates filtered by status |
+| `inbox list [--status pending\|promoted\|dismissed\|all]` | List staged inbox candidates filtered by status |
 | `inbox promote <INBOX-ID> [--sink ...]` | Atomically promote a confirmed inbox item into a formal `EXP-XXX` entry |
 | `inbox dismiss <INBOX-ID> [--reason ...]` | Dismiss/archive a low-value or obsolete inbox item while keeping audit trail |
 | `project list` | List all `Project_XXX_*` and `ProjectXXX_*` directories and highest ID |
@@ -213,7 +215,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-**18 Python unittest end-to-end tests (21 with pytest) + 3 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test**.
+**34 Python unittest end-to-end tests + 4 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test** (both NDJSON and `Content-Length` framing).
 
 ## License
 

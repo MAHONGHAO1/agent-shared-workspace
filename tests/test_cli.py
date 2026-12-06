@@ -474,6 +474,318 @@ class WorkspaceCliTest(unittest.TestCase):
         self.assertEqual(doc_err.returncode, 1)
         self.assertIn("经验索引计数不一致", doc_err.stdout)
 
+    def test_parent_repo_pollution_guard_and_marker_requirement(self) -> None:
+        with tempfile.TemporaryDirectory() as outer_tmp:
+            parent_repo = Path(outer_tmp)
+            _init_git(parent_repo)
+            parent_secret = parent_repo / "parent_uncommitted.txt"
+            parent_secret.write_text("do not stage me", encoding="utf-8")
+
+            child_ws = parent_repo / "sub_workspace"
+            child_ws.mkdir()
+            init_res = self.run_tool("init", "--lang", "en", "--no-git", root=child_ws)
+            self.assertEqual(init_res.returncode, 0, init_res.stderr)
+            self.assertFalse((child_ws / ".git").exists())
+
+            # guard and commit inside child_ws MUST NOT walk up to parent_repo/.git
+            guard_res = self.run_tool("guard", root=child_ws)
+            self.assertEqual(guard_res.returncode, 2)
+
+            commit_res = self.run_tool("commit", "-m", "should fail", root=child_ws)
+            self.assertEqual(commit_res.returncode, 1)
+
+            staged_in_parent = subprocess.run(
+                ["git", "diff", "--cached", "--name-only"],
+                cwd=parent_repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(staged_in_parent, "")
+
+        # Empty git repo without workspace core files must also refuse commit
+        with tempfile.TemporaryDirectory() as bare_ws_tmp:
+            bare_ws = Path(bare_ws_tmp)
+            _init_git(bare_ws)
+            (bare_ws / "random.txt").write_text("unrelated", encoding="utf-8")
+            refuse = self.run_tool("commit", "-m", "unrelated repo", root=bare_ws)
+            self.assertEqual(refuse.returncode, 1)
+            self.assertIn("未检测到工作空间核心文件", refuse.stderr)
+
+    def test_commit_succeeds_without_gitignore_under_windows_mandatory_lock(self) -> None:
+        # Even when .gitignore is absent (as in setUp), msvcrt mandatory lock on .workspace.lock
+        # must never cause `git add` to fail with exit code 128.
+        gi = self.root / ".gitignore"
+        if gi.exists():
+            gi.unlink()
+        (self.root / "AGENTS.md").write_text("# Updated rule\n", encoding="utf-8")
+        res = self.run_tool("commit", "-m", "commit without gitignore")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=self.root, text=True).splitlines()
+        self.assertNotIn(".workspace.lock", tracked)
+
+    def test_windows_backslash_paths_never_crash_re_sub(self) -> None:
+        self.run_tool("project", "new", "WinPathProj", "--owner", "tester")
+        win_status = r"已验证 C:\Users\MA\Desktop\1\r\n\u1234 路径"
+        win_entry = r"`C:\Users\MA\project\docs\entry.md`"
+
+        up = self.run_tool("project", "update", "001", "--status", win_status, "--entry", win_entry)
+        self.assertEqual(up.returncode, 0, up.stderr)
+        board = (self.root / "全局工作台.md").read_text(encoding="utf-8")
+        self.assertIn(r"C:\Users\MA\Desktop\1\r\n\u1234", board)
+        self.assertIn(win_entry, board)
+
+        ho = self.run_tool(
+            "handoff",
+            "001",
+            "--agent",
+            "codex",
+            "--status",
+            r"输出落盘 C:\Users\MA\output\build",
+            "--done",
+            r"检查 C:\Users\MA\logs\test.log",
+        )
+        self.assertEqual(ho.returncode, 0, ho.stderr)
+
+        self.run_tool("inbox", "add", "--title", "Backslash inbox", "--source", "codex")
+        dis = self.run_tool("inbox", "dismiss", "001", "--reason", r"日志在 C:\Users\MA\temp\1")
+        self.assertEqual(dis.returncode, 0, dis.stderr)
+        inbox_txt = (self.root / "记忆收件箱.md").read_text(encoding="utf-8")
+        self.assertIn(r"C:\Users\MA\temp\1", inbox_txt)
+
+    def test_transactional_sink_and_atomic_write_leaves_no_tmp(self) -> None:
+        self.run_tool("project", "new", "SinkTarget", "--owner", "tester")
+        proj_dir = self.root / "Project_001_SinkTarget"
+        sink_file = proj_dir / "docs" / "踩坑与复用经验.md"
+
+        # Corrupt GLOBAL_LOG table header -> exp add --sink must fail BEFORE creating sink_file
+        (self.root / "全局复用与踩坑日志.md").write_text("# 损坏的日志无表头\n", encoding="utf-8")
+        bad = self.run_tool("exp", "add", "--title", "不应写入下沉文件", "--sink", "001")
+        self.assertEqual(bad.returncode, 1)
+        self.assertFalse(sink_file.exists(), "sink_file should not be written when GLOBAL_LOG header is invalid")
+
+        # Verify no residual .tmp files exist anywhere in workspace
+        tmp_files = list(self.root.rglob("*.tmp"))
+        self.assertEqual(tmp_files, [])
+
+    def test_inbox_multiline_fields_content_preservation_and_section_spacing(self) -> None:
+        r1 = self.run_tool(
+            "inbox",
+            "add",
+            "--title",
+            "多行字段与候选正文共存",
+            "--source",
+            "claude-code",
+            "--phenomenon",
+            "第一行现象\n第二行现象补充",
+            "--solution",
+            "1. 步骤一\n2. 步骤二",
+            "--content",
+            "自由格式上下文第一行\n自由格式上下文第二行",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_tool("inbox", "add", "--title", "第二条待驳回", "--source", "codex")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        prom = self.run_tool("inbox", "promote", "1", "--agent", "reviewer")
+        self.assertEqual(prom.returncode, 0, prom.stderr)
+
+        log_text = (self.root / "全局复用与踩坑日志.md").read_text(encoding="utf-8")
+        self.assertIn("第一行现象", log_text)
+        self.assertIn("第二行现象补充", log_text)
+        self.assertIn("1. 步骤一", log_text)
+        self.assertIn("2. 步骤二", log_text)
+        self.assertIn("自由格式上下文第一行", log_text)
+        self.assertIn("自由格式上下文第二行", log_text)
+
+        dis = self.run_tool("inbox", "dismiss", "2", "--reason", "重复")
+        self.assertEqual(dis.returncode, 0, dis.stderr)
+
+        # Ensure double-newline separation between ## INBOX-001 and ## INBOX-002
+        inbox_text = (self.root / "记忆收件箱.md").read_text(encoding="utf-8")
+        self.assertRegex(inbox_text, r"处理状态：已提升[^\n]*\n\n## INBOX-002")
+
+        # Verify --status dismissed / closed filters
+        listed_dis = self.run_tool("inbox", "list", "--status", "dismissed")
+        self.assertEqual(listed_dis.returncode, 0, listed_dis.stderr)
+        self.assertIn("INBOX-002", listed_dis.stdout)
+        self.assertNotIn("INBOX-001", listed_dis.stdout)
+
+    def test_markdown_table_pipe_and_newline_sanitization(self) -> None:
+        self.run_tool("init", "--lang", "zh")
+        add_res = self.run_tool(
+            "exp",
+            "add",
+            "--title",
+            "管道符 A | B\n换行标题",
+            "--type",
+            "踩坑 | 规范",
+            "--tag",
+            "pipe",
+        )
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+
+        self.run_tool("project", "new", "PipeProj", "--owner", "tester")
+        up_res = self.run_tool(
+            "project",
+            "update",
+            "001",
+            "--status",
+            "阶段一 | 阶段二\n完成",
+            "--entry",
+            "`README.md` | `docs/a.md`",
+        )
+        self.assertEqual(up_res.returncode, 0, up_res.stderr)
+
+        self.run_tool("commit", "-m", "sanitized tables")
+        doc = self.run_tool("doctor", "--strict")
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+
+    def test_project_new_rejects_invalid_and_traversal_names(self) -> None:
+        for bad_name in ("", "   ", ".", "..", "../escape", "a/b", r"a\b", "bad:name", "bad|name", "bad*name", "bad?name"):
+            res = self.run_tool("project", "new", bad_name)
+            self.assertNotEqual(res.returncode, 0, f"Expected failure for project name {bad_name!r}")
+
+    def test_exp_word_boundaries_numeric_get_missing_exit_and_sunk_spaces_search(self) -> None:
+        # Create project with spaces in name and sink an EXP into it
+        p_res = self.run_tool("project", "new", "My Cool App", "--owner", "codex")
+        self.assertEqual(p_res.returncode, 0, p_res.stderr)
+
+        sunk = self.run_tool(
+            "exp",
+            "add",
+            "--title",
+            "First entry (#docker)",
+            "--phenomenon",
+            "UniqueSunkKeywordInProjectWithSpaces",
+            "--sink",
+            "1",
+        )
+        self.assertEqual(sunk.returncode, 0, sunk.stderr)
+
+        # Add normal EXP-002 with body-only keyword while EXP-001 also exists
+        r2 = self.run_tool(
+            "exp",
+            "add",
+            "--title",
+            "Second entry #docker",
+            "--solution",
+            "SharedTokenAcrossIndexAndBody plus OnlyInBodyKeyword",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        # Manually append EXP-0010 to verify EXP-001 never matches EXP-0010
+        log_path = self.root / "全局复用与踩坑日志.md"
+        log_txt = log_path.read_text(encoding="utf-8")
+        log_txt = log_txt.replace("现行条目（2 条）", "现行条目（3 条）")
+        log_txt = log_txt.replace(
+            "| --- | --- | --- | --- | --- |\n",
+            "| --- | --- | --- | --- | --- |\n| EXP-0010 | 2026-12-06 | 踩坑 | Tenth entry | 正文 |\n",
+        )
+        log_txt += "\n### EXP-0010｜2026-12-06｜Tenth entry\n\n- 现象：十号条目专属内容\n"
+        log_path.write_text(log_txt, encoding="utf-8")
+
+        # Numeric `exp get 1` -> EXP-001 (reads sunk body with spaces in folder name, NEVER EXP-0010!)
+        get_1 = self.run_tool("exp", "get", "1")
+        self.assertEqual(get_1.returncode, 0, get_1.stderr)
+        self.assertIn("EXP-001", get_1.stdout)
+        self.assertIn("UniqueSunkKeywordInProjectWithSpaces", get_1.stdout)
+        self.assertNotIn("十号条目专属内容", get_1.stdout)
+
+        # `exp update 1` updates sunk EXP-001 in folder with spaces, NOT EXP-0010
+        up_1 = self.run_tool("exp", "update", "1", "--note", "AppendedToSunkSpaceProject")
+        self.assertEqual(up_1.returncode, 0, up_1.stderr)
+        sink_path = self.root / "Project_001_My Cool App" / "docs" / "踩坑与复用经验.md"
+        self.assertIn("AppendedToSunkSpaceProject", sink_path.read_text(encoding="utf-8"))
+        self.assertNotIn("AppendedToSunkSpaceProject", log_path.read_text(encoding="utf-8"))
+
+        # `exp get EXP-999` returns non-zero exit code
+        missing = self.run_tool("exp", "get", "EXP-999")
+        self.assertEqual(missing.returncode, 1)
+
+        # `exp search` finds sunk body keyword AND body-only keyword, and `--list-tags` deduplicates per EXP & strips ')'
+        s_sunk = self.run_tool("exp", "search", "UniqueSunkKeywordInProjectWithSpaces")
+        self.assertEqual(s_sunk.returncode, 0, s_sunk.stderr)
+        self.assertIn("EXP-001", s_sunk.stdout)
+
+        s_body = self.run_tool("exp", "search", "OnlyInBodyKeyword")
+        self.assertEqual(s_body.returncode, 0, s_body.stderr)
+        self.assertIn("EXP-002", s_body.stdout)
+
+        tags_out = self.run_tool("exp", "search", "--list-tags")
+        self.assertEqual(tags_out.returncode, 0, tags_out.stderr)
+        self.assertIn("#docker (2)", tags_out.stdout)
+        self.assertNotIn("docker)", tags_out.stdout)
+
+        # Next exp add must see EXP-0010 and allocate EXP-011
+        r11 = self.run_tool("exp", "add", "--title", "After ten")
+        self.assertEqual(r11.returncode, 0, r11.stderr)
+        self.assertIn("EXP-011", r11.stdout)
+
+    def test_fresh_init_passes_doctor_strict_and_invalid_config_warns_and_4digit_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            self.assertEqual(self.run_tool("init", "--lang", "zh", root=ws).returncode, 0)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=ws, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=ws, check=True)
+            self.assertEqual(self.run_tool("commit", "-m", "fresh init", root=ws).returncode, 0)
+
+            # Fresh init + commit immediately passes doctor --strict with 0 warnings!
+            doc = self.run_tool("doctor", "--strict", root=ws)
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+            self.assertIn("0 error(s), 0 warning(s)", doc.stdout)
+
+            # 4-digit project IDs (>= 1000) work across project new, update, and status
+            (ws / "Project_1000_Seed").mkdir()
+            p1001 = self.run_tool("project", "new", "ScaleTest", "--owner", "codex", root=ws)
+            self.assertEqual(p1001.returncode, 0, p1001.stderr)
+            self.assertTrue((ws / "Project_1001_ScaleTest").is_dir())
+            up1001 = self.run_tool("project", "update", "1001", "--status", "进行中：千号项目验证", root=ws)
+            self.assertEqual(up1001.returncode, 0, up1001.stderr)
+            st = self.run_tool("status", root=ws)
+            self.assertIn("Project_1001_ScaleTest", st.stdout)
+
+            # Invalid JSON in workspace.config.json surfaces clear warning on stderr
+            (ws / "workspace.config.json").write_text("{invalid json", encoding="utf-8")
+            bad_cfg_run = self.run_tool("project", "list", root=ws)
+            self.assertEqual(bad_cfg_run.returncode, 0)
+            self.assertIn("解析失败", bad_cfg_run.stderr)
+
+    def test_workspace_lock_thread_safety_and_non_contention_fail_fast(self) -> None:
+        sys.path.insert(0, str(ROOT / "src"))
+        from agent_shared_workspace.cli import WorkspaceLock
+
+        # Directory as lock path must fail immediately without waiting for timeout
+        bad_dir_lock = self.root / "lock_is_a_dir"
+        bad_dir_lock.mkdir()
+        t0 = time.monotonic()
+        with self.assertRaises(IsADirectoryError):
+            with WorkspaceLock(lock_path=bad_dir_lock, timeout=5.0):
+                pass
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Reentrant in same thread, mutually exclusive across different threads
+        shared_lock = self.root / ".thread_test.lock"
+        import threading
+
+        other_thread_error: list[BaseException] = []
+
+        def contender() -> None:
+            try:
+                with WorkspaceLock(lock_path=shared_lock, timeout=0.15):
+                    pass
+            except BaseException as exc:
+                other_thread_error.append(exc)
+
+        with WorkspaceLock(lock_path=shared_lock, timeout=1.0):
+            with WorkspaceLock(lock_path=shared_lock, timeout=1.0):
+                worker = threading.Thread(target=contender)
+                worker.start()
+                worker.join(timeout=5.0)
+
+        self.assertEqual(len(other_thread_error), 1)
+        self.assertIsInstance(other_thread_error[0], TimeoutError)
+
 
 if __name__ == "__main__":
     unittest.main()

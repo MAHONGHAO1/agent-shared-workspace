@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,17 +30,20 @@ else:
 DEFAULT_WORKSPACE_ROOT: Path | None = None
 
 # Keep this in sync with pyproject.toml; tests/test_cli_copies.py checks it.
-CLI_VERSION = "0.2.0"
+CLI_VERSION = "0.2.1"
 
 
 def cli_version() -> str:
-    """Return the installed package version, or the bundled fallback."""
+    """Return the installed package version when run as package, or bundled CLI_VERSION."""
+    if __package__ != "agent_shared_workspace":
+        return CLI_VERSION
     try:
         from importlib.metadata import version
 
         return version("agent-shared-workspace")
     except Exception:
         return CLI_VERSION
+
 
 DEFAULT_FILES_ZH = {
     "agents": "AGENTS.md",
@@ -68,6 +73,16 @@ DEFAULT_PROJECT_CFG = {
 CONFIG_FILENAME = "workspace.config.json"
 LOCK_FILENAME = ".workspace.lock"
 PROJECT_DIR_RE = re.compile(r"^Project_?(\d+)_(.+)$")
+_INVALID_PROJ_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+
+
+def _warn_stderr(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stderr, "encoding", None) or "utf-8"
+        safe = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=sys.stderr)
 
 
 def resolve_workspace_root() -> Path:
@@ -86,6 +101,8 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
     if cfg_path.is_file():
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON must be an object")
             lang = str(data.get("lang", "zh")).lower()
             defaults = DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH
             files = dict(defaults)
@@ -107,8 +124,8 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
                     if isinstance(val, str) and val.strip():
                         project_cfg[key] = val.strip()
             return lang, files, project_cfg
-        except (OSError, json.JSONDecodeError):
-            pass
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            _warn_stderr(f"警告: 配置文件 {cfg_path} 解析失败（{exc}），已回退默认配置。")
 
     if (root / DEFAULT_FILES_EN["log"]).exists() or (root / DEFAULT_FILES_EN["board"]).exists():
         if not (root / DEFAULT_FILES_ZH["log"]).exists() and not (root / DEFAULT_FILES_ZH["board"]).exists():
@@ -129,16 +146,18 @@ LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
 
 
 # -------------------------------------------------------------
-# Cross-process Reentrant File Lock (stdlib only)
+# Cross-process & Thread-safe Reentrant File Lock (stdlib only)
 # -------------------------------------------------------------
 class WorkspaceLock:
     """Cross-process exclusive file lock (msvcrt on Windows, fcntl on POSIX).
 
-    Reentrant within the same Python process so compound commands like
-    ``handoff`` -> ``project update`` never self-deadlock.
+    Reentrant within the same (pid, thread_id, lock_path) so compound commands
+    like ``handoff`` -> ``project update`` or ``inbox promote`` -> ``exp add``
+    never self-deadlock while remaining mutually exclusive across threads/processes.
     """
 
-    _held: dict[Path, tuple[int, Any]] = {}
+    _held: dict[tuple[int, int, Path], tuple[int, Any]] = {}
+    _guard = threading.Lock()
 
     def __init__(self, lock_path: Path | None = None, timeout: float | None = None) -> None:
         self.lock_path = (lock_path or LOCK_FILE).resolve()
@@ -150,44 +169,71 @@ class WorkspaceLock:
                 timeout = 10.0
         self.timeout = max(0.0, timeout)
 
+    def _key(self) -> tuple[int, int, Path]:
+        return (os.getpid(), threading.get_ident(), self.lock_path)
+
+    def _is_lock_contention(self, exc: OSError) -> bool:
+        if isinstance(exc, IsADirectoryError) or self.lock_path.is_dir():
+            return False
+        winerr = getattr(exc, "winerror", None)
+        if winerr in (32, 33):  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            return True
+        if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1)):
+            return True
+        return False
+
     def acquire(self) -> None:
-        if self.lock_path in self._held:
-            depth, handle = self._held[self.lock_path]
-            self._held[self.lock_path] = (depth + 1, handle)
-            return
+        key = self._key()
+        with self._guard:
+            if key in self._held:
+                depth, handle = self._held[key]
+                self._held[key] = (depth + 1, handle)
+                return
 
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.lock_path, "a+b")
         deadline = time.monotonic() + self.timeout
 
         while True:
+            handle = None
             try:
+                if self.lock_path.is_dir():
+                    raise IsADirectoryError(errno.EISDIR, "Lock path is a directory", str(self.lock_path))
+                handle = open(self.lock_path, "a+b")
                 if os.name == "nt":
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._held[self.lock_path] = (1, handle)
+                with self._guard:
+                    self._held[key] = (1, handle)
                 return
-            except OSError:
+            except OSError as exc:
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                if not self._is_lock_contention(exc):
+                    raise
                 if time.monotonic() >= deadline:
-                    handle.close()
                     raise TimeoutError(
                         f"等待工作区写锁超时（{self.timeout:.1f}s）：{self.lock_path}。"
                         "可能有其他 Agent 正在写入，请稍后重试。"
-                    )
+                    ) from exc
                 time.sleep(0.05)
 
     def release(self) -> None:
-        entry = self._held.get(self.lock_path)
-        if not entry:
-            return
-        depth, handle = entry
-        if depth > 1:
-            self._held[self.lock_path] = (depth - 1, handle)
-            return
+        key = self._key()
+        with self._guard:
+            entry = self._held.get(key)
+            if not entry:
+                return
+            depth, handle = entry
+            if depth > 1:
+                self._held[key] = (depth - 1, handle)
+                return
+            del self._held[key]
 
-        del self._held[self.lock_path]
         try:
             if os.name == "nt":
                 handle.seek(0)
@@ -213,7 +259,44 @@ def read_text(path: Path) -> str:
 
 
 def write_text(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
+    """Atomically write UTF-8 text via sibling temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.02 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def sanitize_table_cell(text: str) -> str:
+    """Sanitize a string for safe single-line Markdown table cell embedding."""
+    cleaned = re.sub(r"[\r\n]+", " ", text).strip()
+    return cleaned.replace("|", "｜")
+
+
+def _format_multiline_bullet(text: str) -> str:
+    """Preserve multi-line field content while indenting continuation lines safely."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n  ".join(lines) if lines else ""
 
 
 def run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -227,8 +310,32 @@ def run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedPro
     )
 
 
+def _verify_workspace_git_repo() -> tuple[bool, str]:
+    """Ensure WORKSPACE_ROOT itself is the top-level Git repository (never a parent repo)."""
+    if not (WORKSPACE_ROOT / ".git").exists():
+        return False, f"工作区根目录缺少独立的 .git 仓库: {WORKSPACE_ROOT}"
+
+    top = run_git(["rev-parse", "--show-toplevel"])
+    if top.returncode != 0 or not top.stdout.strip():
+        return False, top.stderr.strip() or top.stdout.strip() or "git rev-parse --show-toplevel 失败"
+
+    try:
+        top_resolved = Path(top.stdout.strip()).resolve()
+        ws_resolved = WORKSPACE_ROOT.resolve()
+    except OSError as exc:
+        return False, str(exc)
+
+    if top_resolved != ws_resolved:
+        return False, f"Git 顶层目录 ({top_resolved}) 与工作区根目录 ({ws_resolved}) 不一致，拒绝跨仓库操作"
+    return True, ""
+
+
 def get_dirty_files() -> tuple[bool, list[str], str]:
     """Return (is_git_repo, dirty_lines, error_message), excluding the lock file."""
+    ok_repo, repo_err = _verify_workspace_git_repo()
+    if not ok_repo:
+        return False, [], repo_err
+
     res = run_git(["-c", "core.quotepath=false", "status", "--porcelain"])
     if res.returncode != 0:
         return False, [], res.stderr.strip() or res.stdout.strip()
@@ -288,7 +395,7 @@ def parse_tags(raw_tags: list[str] | None) -> list[str]:
 def extract_hashtags(text: str) -> list[str]:
     """Extract #tag tokens from markdown text without matching markdown headings."""
     tags: list[str] = []
-    for match in re.finditer(r"(?:^|[\s（(\[|，,])#([^\s#|,，。）\]]+)", text):
+    for match in re.finditer(r"(?:^|[\s（(\[|，,])#([^\s#|,，。）)\]]+)", text):
         tag = match.group(1).strip()
         if tag and not re.fullmatch(r"\d+", tag):
             tags.append(tag)
@@ -343,6 +450,7 @@ This workspace is the single source of truth for all coding agents.
 3. Update `docs/当前状态与交接.md` via `handoff` before pausing or finishing.
 4. Commit all changes via `commit -m "..."`.
 """,
+            DEFAULT_FILES_EN["inbox"]: "# Memory Inbox\n\n## Pending Candidates\n",
         }
 
     return {
@@ -381,6 +489,7 @@ This workspace is the single source of truth for all coding agents.
 3. 阶段完成或暂停前使用 `handoff` 更新交接与登记表。
 4. 结束前使用 `commit -m "..."` 提交工作区变更。
 """,
+        DEFAULT_FILES_ZH["inbox"]: "# 记忆收件箱\n\n## 当前候选\n",
     }
 
 
@@ -446,15 +555,87 @@ def cmd_init(lang: str = "zh", no_git: bool = False) -> None:
 # -------------------------------------------------------------
 # EXP Operations (Read, Add, Update, Tags)
 # -------------------------------------------------------------
+def _normalize_exp_id(raw_id: str) -> str:
+    clean = raw_id.strip().upper()
+    if clean.startswith("EXP-"):
+        suffix = clean[4:].strip()
+        if suffix.isdigit():
+            return f"EXP-{int(suffix):03d}" if len(suffix) < 3 else f"EXP-{suffix}"
+        return clean
+    if clean.isdigit():
+        return f"EXP-{int(clean):03d}" if len(clean) < 3 else f"EXP-{clean}"
+    return f"EXP-{clean}"
+
+
+def _resolve_sunk_file(location: str) -> Path | None:
+    """Resolve a sunk experience markdown file from an index Location cell (supports spaces in folder names)."""
+    loc = location.strip()
+    if not loc:
+        return None
+    m_proj = re.search(r"(Project_?\d+_[^`｜|]+?)(?:\s+`([^`]+)`|\s*$)", loc)
+    if not m_proj:
+        return None
+    proj_name = m_proj.group(1).strip()
+    rel_path = m_proj.group(2).strip() if m_proj.group(2) else WORKSPACE_PROJECT["sink_relpath"]
+
+    p_dir = WORKSPACE_ROOT / proj_name
+    if not p_dir.is_dir():
+        m_num = re.match(r"^Project_?(\d+)_", proj_name)
+        if m_num:
+            alt = find_project_dir(m_num.group(1))
+            if alt is not None:
+                p_dir = alt
+    if not p_dir.is_dir():
+        return None
+    return p_dir / rel_path
+
+
+def _extract_exp_sections(markdown_text: str) -> dict[str, str]:
+    """Extract {EXP-XXX: section_text} using exact word boundaries on EXP IDs."""
+    heading_pat = re.compile(r"^###?\s+[^\n]*", re.MULTILINE)
+    exp_head_pat = re.compile(r"^###?\s+(EXP-\d+)\b", re.IGNORECASE)
+    headings = list(heading_pat.finditer(markdown_text))
+    sections: dict[str, str] = {}
+    for idx, hm in enumerate(headings):
+        em = exp_head_pat.match(hm.group(0))
+        if not em:
+            continue
+        eid = _normalize_exp_id(em.group(1))
+        start = hm.start()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(markdown_text)
+        sections[eid] = markdown_text[start:end].strip()
+    return sections
+
+
+def _collect_sunk_sections(index_locations: dict[str, str]) -> dict[str, tuple[Path, str]]:
+    """Collect {EXP-XXX: (sink_file, section_text)} across referenced sunk files."""
+    sunk_map: dict[str, tuple[Path, str]] = {}
+    parsed_files: dict[Path, dict[str, str]] = {}
+    for eid, loc in index_locations.items():
+        if "下沉" not in loc and "sunk" not in loc.lower():
+            continue
+        sink_file = _resolve_sunk_file(loc)
+        if sink_file is None or not sink_file.is_file():
+            continue
+        resolved = sink_file.resolve()
+        if resolved not in parsed_files:
+            parsed_files[resolved] = _extract_exp_sections(read_text(sink_file))
+        sec = parsed_files[resolved].get(eid)
+        if sec:
+            sunk_map[eid] = (sink_file, sec)
+    return sunk_map
+
+
 def get_max_exp_id() -> int:
     if not GLOBAL_LOG.exists():
         return 0
     content = read_text(GLOBAL_LOG)
     max_id = 0
-    for match in re.finditer(r"^\|\s*EXP-(\d+)\s*\|", content, re.MULTILINE):
-        val = int(match.group(1))
-        if val > max_id:
-            max_id = val
+    for pat in (r"^\|\s*EXP-(\d+)\s*\|", r"^###?\s+EXP-(\d+)\b"):
+        for match in re.finditer(pat, content, re.MULTILINE):
+            val = int(match.group(1))
+            if val > max_id:
+                max_id = val
     return max_id
 
 
@@ -464,15 +645,45 @@ def cmd_exp_list_tags() -> None:
         sys.exit(1)
 
     content = read_text(GLOBAL_LOG)
-    counts: dict[str, int] = {}
+    tags_by_exp: dict[str, set[str]] = {}
     display_name: dict[str, str] = {}
+    index_locations: dict[str, str] = {}
 
     for line in content.splitlines():
-        if line.startswith("| EXP-") or line.startswith("- 标签：") or line.startswith("- Tags:"):
+        m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
+        if m_row:
+            eid = _normalize_exp_id(m_row.group(1))
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 6:
+                index_locations[eid] = parts[5]
+            bucket = tags_by_exp.setdefault(eid, set())
             for tag in extract_hashtags(line):
                 key = tag.lower()
-                counts[key] = counts.get(key, 0) + 1
+                bucket.add(key)
                 display_name.setdefault(key, tag)
+
+    for eid, sec in _extract_exp_sections(content).items():
+        bucket = tags_by_exp.setdefault(eid, set())
+        for sec_line in sec.splitlines():
+            if sec_line.startswith("### ") or sec_line.startswith("## ") or sec_line.startswith("- 标签：") or sec_line.startswith("- Tags:"):
+                for tag in extract_hashtags(sec_line):
+                    key = tag.lower()
+                    bucket.add(key)
+                    display_name.setdefault(key, tag)
+
+    for eid, (_sfile, sec) in _collect_sunk_sections(index_locations).items():
+        bucket = tags_by_exp.setdefault(eid, set())
+        for sec_line in sec.splitlines():
+            if sec_line.startswith("### ") or sec_line.startswith("## ") or sec_line.startswith("- 标签：") or sec_line.startswith("- Tags:"):
+                for tag in extract_hashtags(sec_line):
+                    key = tag.lower()
+                    bucket.add(key)
+                    display_name.setdefault(key, tag)
+
+    counts: dict[str, int] = {}
+    for tag_set in tags_by_exp.values():
+        for key in tag_set:
+            counts[key] = counts.get(key, 0) + 1
 
     if not counts:
         print("当前暂无已登记标签。使用 `exp add --tag <标签>` 为经验打标。")
@@ -498,7 +709,6 @@ def cmd_exp_search(query: str = "", raw_tags: list[str] | None = None, list_tags
         sys.exit(1)
 
     content = read_text(GLOBAL_LOG)
-    lines = content.splitlines()
 
     cond_parts: list[str] = []
     if query:
@@ -507,31 +717,61 @@ def cmd_exp_search(query: str = "", raw_tags: list[str] | None = None, list_tags
         cond_parts.append("标签: " + " ".join(f"#{t}" for t in tags))
     print(f"=== 搜索踩坑与复用经验 ({'，'.join(cond_parts)}) ===")
 
-    matches = 0
-    in_table = False
-    for line in lines:
-        if line.startswith("| EXP-") or (in_table and line.startswith("|")):
-            in_table = True
-            q_ok = (not query) or (query.lower() in line.lower())
-            t_ok = text_matches_tags(line, tags)
-            if q_ok and t_ok:
-                print(line)
-                matches += 1
-        elif in_table and not line.startswith("|"):
-            in_table = False
+    ordered_ids: list[str] = []
+    seen_ids: set[str] = set()
+    index_rows: dict[str, str] = {}
+    index_locations: dict[str, str] = {}
 
-    if matches == 0:
-        print("未在经验索引表中找到匹配项，尝试检索全文段落...")
-        sections = re.split(r"(?=^### EXP-\d+)", content, flags=re.MULTILINE)
-        for sec in sections:
-            if not sec.startswith("### EXP-"):
-                continue
-            q_ok = (not query) or (query.lower() in sec.lower())
-            t_ok = text_matches_tags(sec, tags)
-            if q_ok and t_ok:
-                snippet = "\n".join(sec.splitlines()[:10])
-                print(f"\n{snippet}\n---")
-                matches += 1
+    for line in content.splitlines():
+        m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
+        if m_row:
+            eid = _normalize_exp_id(m_row.group(1))
+            index_rows[eid] = line
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 6:
+                index_locations[eid] = parts[5]
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                ordered_ids.append(eid)
+
+    body_sections = _extract_exp_sections(content)
+    for eid in body_sections:
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            ordered_ids.append(eid)
+
+    sunk_sections = _collect_sunk_sections(index_locations)
+    for eid in sunk_sections:
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            ordered_ids.append(eid)
+
+    q_lower = query.lower()
+    matches = 0
+    for eid in ordered_ids:
+        row_line = index_rows.get(eid, "")
+        body_sec = body_sections.get(eid, "")
+        sunk_info = sunk_sections.get(eid)
+        sunk_sec = sunk_info[1] if sunk_info else ""
+
+        combined_text = "\n".join(part for part in (row_line, body_sec, sunk_sec) if part)
+        q_ok = (not q_lower) or (q_lower in combined_text.lower())
+        t_ok = text_matches_tags(combined_text, tags)
+        if not (q_ok and t_ok):
+            continue
+
+        matches += 1
+        if row_line:
+            print(row_line)
+            if q_lower and q_lower not in row_line.lower():
+                detail_src = sunk_sec or body_sec
+                if detail_src:
+                    snippet = "\n".join(detail_src.splitlines()[:6])
+                    print(f"{snippet}\n---")
+        else:
+            detail_src = body_sec or sunk_sec
+            snippet = "\n".join(detail_src.splitlines()[:10])
+            print(f"\n{snippet}\n---")
 
     if matches == 0:
         print("无匹配经验条目。")
@@ -540,9 +780,7 @@ def cmd_exp_search(query: str = "", raw_tags: list[str] | None = None, list_tags
 
 
 def cmd_exp_get(exp_id: str) -> None:
-    exp_id = exp_id.upper()
-    if not exp_id.startswith("EXP-"):
-        exp_id = f"EXP-{exp_id}"
+    exp_id = _normalize_exp_id(exp_id)
 
     if not GLOBAL_LOG.exists():
         print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
@@ -551,37 +789,39 @@ def cmd_exp_get(exp_id: str) -> None:
     content = read_text(GLOBAL_LOG)
     lines = content.splitlines()
 
+    found_index = False
     location = None
+    row_pat = re.compile(rf"^\|\s*{re.escape(exp_id)}\s*\|")
     for line in lines:
-        if f"| {exp_id} |" in line or f"|{exp_id}|" in line:
+        if row_pat.match(line):
             print(f"【索引登记】: {line}")
+            found_index = True
             parts = [p.strip() for p in line.split("|")]
             if len(parts) >= 6:
                 location = parts[5]
             break
 
-    found = False
-    captured: list[str] = []
-    recording = False
-    for line in lines:
-        if line.startswith(f"### {exp_id}") or line.startswith(f"## {exp_id}"):
-            recording = True
-            captured.append(line)
-            continue
-        if recording:
-            if line.startswith("### ") or line.startswith("## "):
-                break
-            captured.append(line)
+    body_sections = _extract_exp_sections(content)
+    found_body = False
+    if exp_id in body_sections:
+        print(body_sections[exp_id])
+        found_body = True
 
-    if captured:
-        print("\n".join(captured).strip())
-        found = True
+    if not found_body and location and ("下沉" in location or "sunk" in location.lower()):
+        print(f"\n该条目细节已下沉至项目文档: {location}")
+        sink_file = _resolve_sunk_file(location)
+        if sink_file is not None and sink_file.is_file():
+            sunk_sections = _extract_exp_sections(read_text(sink_file))
+            if exp_id in sunk_sections:
+                print(f"\n{sunk_sections[exp_id]}")
+                found_body = True
 
-    if not found:
-        if location and ("下沉" in location or "sunk" in location.lower()):
-            print(f"\n该条目细节已下沉至项目文档: {location}")
-        else:
-            print(f"\n未在全局日志正文中检索到 {exp_id} 的详情。可能已归档或下沉。")
+    if not found_index and not found_body:
+        print(f"错误: 未找到经验条目 {exp_id}。", file=sys.stderr)
+        sys.exit(1)
+
+    if found_index and not found_body and not (location and ("下沉" in location or "sunk" in location.lower())):
+        print(f"\n未在全局日志正文中检索到 {exp_id} 的详情。可能已归档或下沉。")
 
 
 def cmd_exp_add(
@@ -601,16 +841,33 @@ def cmd_exp_add(
 
     tags = parse_tags(raw_tags)
     tag_str = " ".join(f"#{t}" for t in tags)
-    display_title = title.strip()
+    display_title = sanitize_table_cell(title)
+    if not display_title:
+        print("错误: 经验标题不能为空。", file=sys.stderr)
+        sys.exit(1)
+
     if tags:
         existing_tags = {t.lower() for t in extract_hashtags(display_title)}
         missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_tags]
         if missing_tags:
             display_title = f"{display_title} {' '.join(missing_tags)}"
 
+    safe_exp_type = sanitize_table_cell(exp_type) or "踩坑+复用方法"
+    safe_agent = sanitize_table_cell(agent) or "Agent"
     sink_relpath = WORKSPACE_PROJECT["sink_relpath"]
 
+    table_header_pat = (
+        r"(\|\s*(?:编号|ID)\s*\|\s*(?:日期|Date)\s*\|\s*(?:类型|Type)\s*"
+        r"\|\s*(?:标题|Title)\s*\|\s*(?:位置|Location)\s*\|\s*\n\|\s*---[^\n]+\n)"
+    )
+
     with WorkspaceLock():
+        # Validate GLOBAL_LOG table header BEFORE touching any sink file so --sink is transactional.
+        content = read_text(GLOBAL_LOG)
+        if not re.search(table_header_pat, content):
+            print("错误: 无法在全局日志中定位索引表格头！", file=sys.stderr)
+            sys.exit(1)
+
         next_id = get_max_exp_id() + 1
         exp_tag = f"EXP-{next_id:03d}"
         today = datetime.date.today().strftime("%Y-%m-%d")
@@ -620,33 +877,29 @@ def cmd_exp_add(
             print(f"警告: 找不到项目 '{sink_proj}'，将直接写入全局正文。", file=sys.stderr)
 
         tag_meta_line = f"- 标签：{tag_str}\n" if tag_str else ""
+        fmt_phen = _format_multiline_bullet(phenomenon)
+        fmt_cause = _format_multiline_bullet(cause)
+        fmt_sol = _format_multiline_bullet(solution)
+        fmt_crit = _format_multiline_bullet(criteria)
 
         if sink_dir:
             p_name = sink_dir.name
             sink_file = sink_dir / sink_relpath
-            sink_file.parent.mkdir(parents=True, exist_ok=True)
-            location_str = f"下沉；{p_name} `{sink_relpath}`"
+            location_str = sanitize_table_cell(f"下沉；{p_name} `{sink_relpath}`")
 
-            exp_body = (
+            sink_body = (
                 f"### {exp_tag}｜{today}｜{display_title}\n\n"
-                f"- 记录主体：{agent}；类型：{exp_type}\n"
+                f"- 记录主体：{safe_agent}；类型：{safe_exp_type}\n"
                 f"{tag_meta_line}"
-                f"- 现象：{phenomenon or '（无）'}\n"
-                f"- 定位：{cause or '（无）'}\n"
-                f"- 处理：{solution or '（无）'}\n"
-                f"- 判据：{criteria or '（无）'}\n"
+                f"- 现象：{fmt_phen or '（无）'}\n"
+                f"- 定位：{fmt_cause or '（无）'}\n"
+                f"- 处理：{fmt_sol or '（无）'}\n"
+                f"- 判据：{fmt_crit or '（无）'}\n"
             )
-            if sink_file.exists():
-                old_sink = read_text(sink_file)
-                write_text(sink_file, old_sink.rstrip() + "\n\n" + exp_body)
-            else:
-                header = f"# {p_name} 踩坑与复用经验下沉库\n\n"
-                write_text(sink_file, header + exp_body)
-            print(f"详细经验已下沉写入: {sink_file}")
         else:
+            sink_file = None
+            sink_body = ""
             location_str = "正文"
-
-        content = read_text(GLOBAL_LOG)
 
         def repl_count_zh(m: re.Match[str]) -> str:
             return f"### 现行条目（{int(m.group(1)) + 1} 条）"
@@ -658,36 +911,40 @@ def cmd_exp_add(
         if n_zh == 0:
             content = re.sub(r"### Active Entries \((\d+)\)", repl_count_en, content, count=1)
 
-        table_header_pat = (
-            r"(\|\s*(?:编号|ID)\s*\|\s*(?:日期|Date)\s*\|\s*(?:类型|Type)\s*"
-            r"\|\s*(?:标题|Title)\s*\|\s*(?:位置|Location)\s*\|\s*\n\|\s*---[^\n]+\n)"
-        )
         m_header = re.search(table_header_pat, content)
-        if not m_header:
-            print("错误: 无法在全局日志中定位索引表格头！", file=sys.stderr)
-            sys.exit(1)
+        assert m_header is not None
 
-        new_row = f"| {exp_tag} | {today} | {exp_type} | {display_title} | {location_str} |\n"
+        new_row = f"| {exp_tag} | {today} | {safe_exp_type} | {display_title} | {location_str} |\n"
         pos = m_header.end()
         content = content[:pos] + new_row + content[pos:]
 
         if not sink_dir:
             exp_body = (
                 f"### {exp_tag}｜{today}｜{display_title}\n\n"
-                f"- 类型：{exp_type}；记录主体：{agent}。\n"
+                f"- 类型：{safe_exp_type}；记录主体：{safe_agent}。\n"
                 f"{tag_meta_line}"
-                f"- 现象：{phenomenon or '待补充'}\n"
-                f"- 定位：{cause or '待补充'}\n"
-                f"- 处理：{solution or '待补充'}\n"
-                f"- 判据：{criteria or '待补充'}\n\n"
+                f"- 现象：{fmt_phen or '待补充'}\n"
+                f"- 定位：{fmt_cause or '待补充'}\n"
+                f"- 处理：{fmt_sol or '待补充'}\n"
+                f"- 判据：{fmt_crit or '待补充'}\n\n"
             )
-            body_pat = r"(\n### EXP-\d+(?:｜|\s*\|))"
+            body_pat = r"(\n### EXP-\d+\b)"
             m_body = re.search(body_pat, content)
             if m_body:
                 b_pos = m_body.start() + 1
                 content = content[:b_pos] + exp_body + content[b_pos:]
             else:
                 content = content.rstrip() + "\n\n" + exp_body
+
+        if sink_file is not None:
+            sink_file.parent.mkdir(parents=True, exist_ok=True)
+            if sink_file.exists():
+                old_sink = read_text(sink_file)
+                write_text(sink_file, old_sink.rstrip() + "\n\n" + sink_body)
+            else:
+                header = f"# {sink_dir.name} 踩坑与复用经验下沉库\n\n"  # type: ignore[union-attr]
+                write_text(sink_file, header + sink_body)
+            print(f"详细经验已下沉写入: {sink_file}")
 
         write_text(GLOBAL_LOG, content)
 
@@ -700,63 +957,81 @@ def cmd_exp_add(
 
 
 def cmd_exp_update(exp_id: str, note: str, agent: str = "Agent") -> None:
-    exp_id = exp_id.upper()
-    if not exp_id.startswith("EXP-"):
-        exp_id = f"EXP-{exp_id}"
+    exp_id = _normalize_exp_id(exp_id)
 
     if not GLOBAL_LOG.exists():
         print(f"错误: 找不到 {GLOBAL_LOG}", file=sys.stderr)
+        sys.exit(1)
+
+    safe_agent = sanitize_table_cell(agent) or "Agent"
+    fmt_note = _format_multiline_bullet(note)
+    if not fmt_note:
+        print("错误: 补充内容不能为空。", file=sys.stderr)
         sys.exit(1)
 
     with WorkspaceLock():
         content = read_text(GLOBAL_LOG)
         today = datetime.date.today().strftime("%Y-%m-%d")
 
-        pat = rf"(### {re.escape(exp_id)}(?:｜|\s*\|)[^\n]+\n(?:(?!### EXP-).)*)"
-        m = re.search(pat, content, re.DOTALL)
+        pat = re.compile(rf"(^###?\s+{re.escape(exp_id)}\b[^\n]*\n(?:(?!^###?\s+).)*)", re.MULTILINE | re.DOTALL)
+        m = pat.search(content)
         if m:
             original_section = m.group(1).rstrip()
-            append_line = f"\n- 补充（{today} {agent}）：{note}\n"
-            updated_section = original_section + append_line
-            new_content = content[: m.start(1)] + updated_section + content[m.end(1) :]
+            append_line = f"\n- 补充（{today} {safe_agent}）：{fmt_note}\n\n"
+            tail = content[m.end(1) :].lstrip("\n")
+            new_content = content[: m.start(1)] + original_section + (append_line if tail else append_line.rstrip() + "\n") + tail
             write_text(GLOBAL_LOG, new_content)
             print(f"成功为 {exp_id} 追加补充更新记忆。")
             return
 
+        row_pat = re.compile(rf"^\|\s*{re.escape(exp_id)}\s*\|")
         for line in content.splitlines():
-            if f"| {exp_id} |" in line and ("下沉" in line or "sunk" in line.lower()):
+            if row_pat.match(line) and ("下沉" in line or "sunk" in line.lower()):
                 parts = [p.strip() for p in line.split("|")]
                 loc = parts[5] if len(parts) >= 6 else ""
-                m_proj = re.search(r"(Project_?\d+_[^`\s]+)", loc)
-                if m_proj:
-                    p_dir = WORKSPACE_ROOT / m_proj.group(1)
-                    m_rel = re.search(r"`([^`]+)`", loc)
-                    rel_path = m_rel.group(1) if m_rel else WORKSPACE_PROJECT["sink_relpath"]
-                    sink_file = p_dir / rel_path
-                    if sink_file.exists():
-                        s_content = read_text(sink_file)
-                        s_m = re.search(pat, s_content, re.DOTALL)
-                        if s_m:
-                            orig_s = s_m.group(1).rstrip()
-                            up_s = orig_s + f"\n- 补充（{today} {agent}）：{note}\n"
-                            new_s_content = s_content[: s_m.start(1)] + up_s + s_content[s_m.end(1) :]
-                            write_text(sink_file, new_s_content)
-                            print(f"成功在下沉文件 {sink_file} 中更新 {exp_id}。")
-                            return
+                sink_file = _resolve_sunk_file(loc)
+                if sink_file is not None and sink_file.exists():
+                    s_content = read_text(sink_file)
+                    s_m = pat.search(s_content)
+                    if s_m:
+                        orig_s = s_m.group(1).rstrip()
+                        append_s = f"\n- 补充（{today} {safe_agent}）：{fmt_note}\n\n"
+                        s_tail = s_content[s_m.end(1) :].lstrip("\n")
+                        new_s_content = (
+                            s_content[: s_m.start(1)]
+                            + orig_s
+                            + (append_s if s_tail else append_s.rstrip() + "\n")
+                            + s_tail
+                        )
+                        write_text(sink_file, new_s_content)
+                        print(f"成功在下沉文件 {sink_file} 中更新 {exp_id}。")
+                        return
 
     print(f"未找到 {exp_id} 的正文段落，无法追加。请核对编号。", file=sys.stderr)
     sys.exit(1)
 
 
 # -------------------------------------------------------------
-# Inbox Operations (Stage, List, Promote)
+# Inbox Operations (Stage, List, Promote, Dismiss)
 # -------------------------------------------------------------
+_INBOX_FIELD_STOP_LOOKAHEAD = (
+    r"(?=\n(?:-\s*)?(?:"
+    r"来源|Source|标签|Tags|候选内容|内容|Content|"
+    r"现象|Phenomenon|定位|原因|Cause|处理|正确做法|Solution|"
+    r"判据|验证|Criteria|建议归属|Suggestion|质量评分|Score|处理状态|Status"
+    r")[：:]|\Z)"
+)
+
+
 def _normalize_inbox_id(raw_id: str) -> str:
     clean = raw_id.strip().upper()
     if clean.startswith("INBOX-"):
+        suffix = clean[6:].strip()
+        if suffix.isdigit():
+            return f"INBOX-{int(suffix):03d}" if len(suffix) < 3 else f"INBOX-{suffix}"
         return clean
     if clean.isdigit():
-        return f"INBOX-{int(clean):03d}"
+        return f"INBOX-{int(clean):03d}" if len(clean) < 3 else f"INBOX-{clean}"
     return clean
 
 
@@ -839,12 +1114,18 @@ def cmd_inbox_add(
 ) -> str:
     tags = parse_tags(raw_tags)
     tag_str = " ".join(f"#{t}" for t in tags)
-    display_title = title.strip()
+    display_title = sanitize_table_cell(title)
+    if not display_title:
+        print("错误: 候选标题不能为空。", file=sys.stderr)
+        sys.exit(1)
+
     if tags:
         existing_tags = {t.lower() for t in extract_hashtags(display_title)}
         missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_tags]
         if missing_tags:
             display_title = f"{display_title} {' '.join(missing_tags)}"
+
+    safe_source = sanitize_table_cell(source) or "Agent"
 
     with WorkspaceLock():
         _ensure_inbox_file()
@@ -855,21 +1136,21 @@ def cmd_inbox_add(
         lines = [
             f"## {inbox_id}｜{today}｜{display_title}",
             "",
-            f"来源：{source}",
+            f"来源：{safe_source}",
         ]
         if tag_str:
             lines.append(f"标签：{tag_str}")
-        if content_note:
+        if content_note.strip():
             lines.extend(["", "候选内容：", "", content_note.strip()])
-        if phenomenon:
+        if phenomenon.strip():
             lines.append(f"现象：{phenomenon.strip()}")
-        if cause:
+        if cause.strip():
             lines.append(f"定位：{cause.strip()}")
-        if solution:
+        if solution.strip():
             lines.append(f"处理：{solution.strip()}")
-        if criteria:
+        if criteria.strip():
             lines.append(f"判据：{criteria.strip()}")
-        if suggestion:
+        if suggestion.strip():
             lines.append(f"建议归属：{suggestion.strip()}")
         lines.append("处理状态：待巡检")
 
@@ -897,6 +1178,7 @@ def cmd_inbox_list(status_filter: str = "all") -> None:
         if status_filter == "all"
         or (status_filter == "pending" and it["status_kind"] == "pending")
         or (status_filter == "promoted" and it["status_kind"] == "promoted")
+        or (status_filter in ("dismissed", "closed") and it["status_kind"] == "closed")
     ]
 
     print(f"=== 记忆收件箱 ({GLOBAL_INBOX}) [筛选: {status_filter}] ===")
@@ -911,22 +1193,28 @@ def cmd_inbox_list(status_filter: str = "all") -> None:
 
 def _extract_inbox_field(block: str, labels: tuple[str, ...]) -> str:
     for label in labels:
-        m = re.search(rf"^(?:-\s*)?{re.escape(label)}[：:]\s*(.+)$", block, re.MULTILINE)
-        if m and m.group(1).strip():
-            return m.group(1).strip()
+        m = re.search(
+            rf"^(?:-\s*)?{re.escape(label)}[：:][ \t]*(.*?){_INBOX_FIELD_STOP_LOOKAHEAD}",
+            block,
+            re.MULTILINE | re.DOTALL,
+        )
+        if m:
+            val = m.group(1).strip()
+            if val:
+                return val
     return ""
 
 
 def _extract_candidate_body(block: str) -> str:
     m = re.search(
-        r"(?:候选内容|内容)[：:]\s*\n(.*?)(?=\n(?:建议归属|质量评分|处理状态|Status)[：:]|\Z)",
+        rf"^(?:-\s*)?(?:候选内容|内容|Content)[：:][ \t]*\n?(.*?){_INBOX_FIELD_STOP_LOOKAHEAD}",
         block,
-        re.DOTALL,
+        re.MULTILINE | re.DOTALL,
     )
     if not m:
         return ""
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in m.group(1).splitlines() if ln.strip()]
-    return "；".join(lines)
+    lines = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
+    return "\n".join(lines)
 
 
 def cmd_inbox_promote(
@@ -957,7 +1245,11 @@ def cmd_inbox_promote(
             sys.exit(1)
 
         block = target["block"]
-        raw_title = re.sub(rf"^##\s+{re.escape(norm_id)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)", "", target["header"]).strip()
+        raw_title = re.sub(
+            rf"^##\s+{re.escape(norm_id)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)",
+            "",
+            target["header"],
+        ).strip()
         final_title = (title_override or raw_title).strip()
         tags = extract_hashtags(block)
 
@@ -968,8 +1260,12 @@ def cmd_inbox_promote(
         source = _extract_inbox_field(block, ("来源", "Source"))
         candidate_body = _extract_candidate_body(block)
 
-        if not any((phenomenon, cause, solution, criteria)) and candidate_body:
-            solution = candidate_body
+        if candidate_body:
+            if not solution:
+                solution = candidate_body
+            elif candidate_body not in solution:
+                solution = f"{solution}\n补充内容：{candidate_body}"
+
         if not phenomenon and source:
             phenomenon = f"来自收件箱 {norm_id}（{source}）"
 
@@ -990,7 +1286,7 @@ def cmd_inbox_promote(
         if re.search(r"^(?:处理状态|Status)[：:].*$", block, re.MULTILINE):
             updated_block = re.sub(
                 r"^(?:处理状态|Status)[：:].*$",
-                new_status_line,
+                lambda _m: new_status_line,
                 block,
                 count=1,
                 flags=re.MULTILINE,
@@ -1000,7 +1296,9 @@ def cmd_inbox_promote(
 
         start = int(target["start"])
         end = int(target["end"])
-        new_content = content[:start] + updated_block + "\n" + content[end:].lstrip("\n")
+        tail = content[end:].lstrip("\n")
+        sep = "\n\n" if tail else "\n"
+        new_content = content[:start] + updated_block.rstrip() + sep + tail
         write_text(GLOBAL_INBOX, new_content.rstrip() + "\n")
 
     print(f"成功将 {norm_id} 提升为正式经验: {exp_id}")
@@ -1025,14 +1323,14 @@ def cmd_inbox_dismiss(inbox_id: str, reason: str = "") -> None:
             sys.exit(1)
 
         today = datetime.date.today().strftime("%Y-%m-%d")
-        reason_clean = reason.strip()
+        reason_clean = re.sub(r"[\r\n]+", " ", reason).strip()
         suffix = f"：{reason_clean}" if reason_clean else ""
         new_status_line = f"处理状态：已驳回（{today}{suffix}）"
         block = target["block"]
         if re.search(r"^(?:处理状态|Status)[：:].*$", block, re.MULTILINE):
             updated_block = re.sub(
                 r"^(?:处理状态|Status)[：:].*$",
-                new_status_line,
+                lambda _m: new_status_line,
                 block,
                 count=1,
                 flags=re.MULTILINE,
@@ -1042,7 +1340,9 @@ def cmd_inbox_dismiss(inbox_id: str, reason: str = "") -> None:
 
         start = int(target["start"])
         end = int(target["end"])
-        new_content = content[:start] + updated_block + "\n" + content[end:].lstrip("\n")
+        tail = content[end:].lstrip("\n")
+        sep = "\n\n" if tail else "\n"
+        new_content = content[:start] + updated_block.rstrip() + sep + tail
         write_text(GLOBAL_INBOX, new_content.rstrip() + "\n")
 
     print(f"已驳回收件箱条目: {norm_id}（{new_status_line}）")
@@ -1051,6 +1351,20 @@ def cmd_inbox_dismiss(inbox_id: str, reason: str = "") -> None:
 # -------------------------------------------------------------
 # Project Operations (Read, New, Update, Handoff)
 # -------------------------------------------------------------
+def _validate_project_name(raw_name: str) -> str:
+    clean = raw_name.strip()
+    if not clean or clean in {".", ".."} or clean.endswith("."):
+        print(f"错误: 非法项目名称 {raw_name!r}（名称不能为空或 '.' / '..'）。", file=sys.stderr)
+        sys.exit(1)
+    if _INVALID_PROJ_NAME_RE.search(clean):
+        print(
+            f"错误: 非法项目名称 {raw_name!r}（不能包含路径分隔符、控制字符或 Windows 保留字符 :*?\"<>|）。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return clean
+
+
 def get_max_project_id() -> int:
     max_id = 0
     if not WORKSPACE_ROOT.exists():
@@ -1084,12 +1398,15 @@ def cmd_project_list() -> None:
 
 
 def cmd_project_new(name: str, owner: str = "Agent") -> None:
+    clean_name = _validate_project_name(name)
+    safe_owner = sanitize_table_cell(owner) or "Agent"
+
     with WorkspaceLock():
         next_id = get_max_project_id() + 1
         prefix = WORKSPACE_PROJECT["prefix"]
         layout = WORKSPACE_PROJECT["layout"]
         handoff_relpath = WORKSPACE_PROJECT["handoff_relpath"]
-        dir_name = f"{prefix}{next_id:03d}_{name}"
+        dir_name = f"{prefix}{next_id:03d}_{clean_name}"
         proj_dir = WORKSPACE_ROOT / dir_name
 
         if proj_dir.exists():
@@ -1106,7 +1423,7 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 
 - 目标：
 - 开始日期：{today}
-- 负责人或执行主体：{owner}
+- 负责人或执行主体：{safe_owner}
 - 当前状态：进行中
 - 输入来源：
 - 交付内容：
@@ -1122,18 +1439,18 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 - 下次检查点：
 """
             write_text(proj_dir / "04_复盘沉淀" / "复盘.md", retro_content)
-            entry_col = f"`00_项目说明/项目说明.md` → `{handoff_relpath}`"
+            entry_col = sanitize_table_cell(f"`00_项目说明/项目说明.md` → `{handoff_relpath}`")
         else:
             proj_dir.mkdir(parents=True)
             (proj_dir / "docs").mkdir()
             (proj_dir / "output").mkdir()
             (proj_dir / "tmp").mkdir()
 
-            readme_content = f"""# {name}
+            readme_content = f"""# {clean_name}
 
 - 项目编号：{prefix}{next_id:03d}
 - 目标与范围：
-- 负责人或执行主体：{owner}
+- 负责人或执行主体：{safe_owner}
 - 当前状态：进行中
 - 启动日期：{today}
 - 启动前检查：已阅读 `{WORKSPACE_FILES['agents']}`、`{WORKSPACE_FILES['board']}`、`{WORKSPACE_FILES['sop']}` 全文及 `{WORKSPACE_FILES['log']}` 经验索引
@@ -1145,14 +1462,14 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 - 验证与交付标准：
 """
             write_text(proj_dir / "README.md", readme_content)
-            entry_col = f"`README.md` → `{handoff_relpath}`"
+            entry_col = sanitize_table_cell(f"`README.md` → `{handoff_relpath}`")
 
         handoff_file = proj_dir / handoff_relpath
         handoff_file.parent.mkdir(parents=True, exist_ok=True)
         handoff_content = f"""# 当前状态与交接
 
 - 项目：{dir_name}
-- 记录主体：{owner}
+- 记录主体：{safe_owner}
 - 创建时间：{today}
 
 ## 1. 当前目标与范围
@@ -1169,7 +1486,7 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
         if GLOBAL_BOARD.exists():
             board_content = read_text(GLOBAL_BOARD)
             new_row = f"| {next_id:03d} | {dir_name} | 进行中：初始化建项 | {entry_col} |\n"
-            pattern = r"(\|\s*\d{3}\s*\|\s*Project_?\d{3}_[^\n]+\n)"
+            pattern = r"(\|\s*\d{3,}\s*\|\s*Project_?\d+_[^\n]+\n)"
             matches = list(re.finditer(pattern, board_content))
             if matches:
                 insert_pos = matches[-1].end()
@@ -1198,6 +1515,9 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 
 
 def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> None:
+    safe_status = sanitize_table_cell(status)
+    safe_entry = sanitize_table_cell(entry) if entry is not None else None
+
     with WorkspaceLock():
         p_dir = find_project_dir(proj_key)
         if not p_dir:
@@ -1213,7 +1533,7 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
                 r_text = read_text(meta_file)
                 new_r_text = re.sub(
                     r"-\s*(?:\*\*)?(?:当前状态|Status)(?:\*\*)?[：:]\s*[^\n]+",
-                    f"- 当前状态：{status}",
+                    lambda _m: f"- 当前状态：{safe_status}",
                     r_text,
                 )
                 if new_r_text != r_text:
@@ -1222,12 +1542,16 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
 
         if GLOBAL_BOARD.exists() and num_str:
             b_text = read_text(GLOBAL_BOARD)
-            row_pat = rf"(\|\s*{num_str}\s*\|\s*{re.escape(p_dir.name)}\s*\|)([^|]+)(\|)([^|]+)(\|)"
+            row_pat = rf"(\|\s*{re.escape(num_str)}\s*\|\s*{re.escape(p_dir.name)}\s*\|)([^|]+)(\|)([^|]+)(\|)"
             m_row = re.search(row_pat, b_text)
             if m_row:
-                new_entry_col = f" {entry.strip()} " if entry else m_row.group(4)
-                repl = f"\\g<1> {status.strip()} \\g<3>{new_entry_col}\\g<5>"
-                b_text = re.sub(row_pat, repl, b_text)
+                new_entry_col = f" {safe_entry} " if safe_entry else m_row.group(4)
+                b_text = re.sub(
+                    row_pat,
+                    lambda m_r: f"{m_r.group(1)} {safe_status} {m_r.group(3)}{new_entry_col}{m_r.group(5)}",
+                    b_text,
+                    count=1,
+                )
                 write_text(GLOBAL_BOARD, b_text)
                 print(f"已同步更新 {GLOBAL_BOARD.name} 登记表状态。")
             else:
@@ -1236,9 +1560,9 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
                     b_text,
                 )
                 if header:
-                    default_entry = entry.strip() if entry else f"`{WORKSPACE_PROJECT['handoff_relpath']}`"
-                    new_row = f"| {num_str} | {p_dir.name} | {status.strip()} | {default_entry} |\n"
-                    matches = list(re.finditer(r"(\|\s*\d{3}\s*\|\s*Project_?\d{3}_[^\n]+\n)", b_text))
+                    default_entry = safe_entry if safe_entry else sanitize_table_cell(f"`{WORKSPACE_PROJECT['handoff_relpath']}`")
+                    new_row = f"| {num_str} | {p_dir.name} | {safe_status} | {default_entry} |\n"
+                    matches = list(re.finditer(r"(\|\s*\d{3,}\s*\|\s*Project_?\d+_[^\n]+\n)", b_text))
                     pos = matches[-1].end() if matches else header.end()
                     write_text(GLOBAL_BOARD, b_text[:pos] + new_row + b_text[pos:])
                     print(f"已补登并更新 {GLOBAL_BOARD.name} 登记表状态。")
@@ -1252,6 +1576,9 @@ def cmd_handoff_record(
     evidence: str = "",
     todo: str = "",
 ) -> None:
+    safe_agent = sanitize_table_cell(agent) or "Agent"
+    safe_status = sanitize_table_cell(status)
+
     with WorkspaceLock():
         p_dir = find_project_dir(proj_key)
         if not p_dir:
@@ -1270,9 +1597,9 @@ def cmd_handoff_record(
             evidence_section = f"\n### 证据\n{evidence_lines}\n"
 
         turn_block = f"""
-## {agent} 交接（{now_str}）
+## {safe_agent} 交接（{now_str}）
 
-- 当前状态：{status}
+- 当前状态：{safe_status}
 
 ### 已完成
 {done_lines}
@@ -1289,7 +1616,7 @@ def cmd_handoff_record(
             write_text(handoff_file, header + turn_block.strip() + "\n")
 
         print(f"已向 {handoff_file} 写入交接记忆记录。")
-        cmd_project_update(proj_key, f"{now_str.split()[0]} {status}")
+        cmd_project_update(proj_key, f"{now_str.split()[0]} {safe_status}")
 
 
 # -------------------------------------------------------------
@@ -1317,7 +1644,7 @@ def cmd_status(guard: bool = False) -> None:
         content = read_text(GLOBAL_BOARD)
         print("\n【进行中 / 重点项目】:")
         for line in content.splitlines():
-            if re.match(r"^\|\s*\d{3}\s*\|", line) and (
+            if re.match(r"^\|\s*\d{3,}\s*\|", line) and (
                 "进行中" in line or "待" in line or "验证" in line or "in progress" in line.lower()
             ):
                 print(line)
@@ -1340,26 +1667,52 @@ def cmd_status(guard: bool = False) -> None:
 
 
 def cmd_commit(msg: str) -> None:
-    if not msg:
+    clean_msg = msg.strip()
+    if not clean_msg:
         print("错误: 必须提供 commit 信息 (-m)", file=sys.stderr)
         sys.exit(1)
 
+    ok_repo, repo_err = _verify_workspace_git_repo()
+    if not ok_repo:
+        print(f"错误: {repo_err}", file=sys.stderr)
+        sys.exit(1)
+
+    has_marker = (
+        (WORKSPACE_ROOT / CONFIG_FILENAME).exists()
+        or GLOBAL_BOARD.exists()
+        or GLOBAL_LOG.exists()
+    )
+    if not has_marker:
+        print(
+            f"错误: {WORKSPACE_ROOT} 未检测到工作空间核心文件（{CONFIG_FILENAME} / {GLOBAL_BOARD.name} / {GLOBAL_LOG.name}），拒绝提交。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     with WorkspaceLock():
-        print(f"=== 提交 Workspace 变更: '{msg}' ===")
-        add_res = run_git(["add", "-A"])
+        print(f"=== 提交 Workspace 变更: '{clean_msg}' ===")
+        # Exclude .workspace.lock so Windows mandatory byte-range lock never triggers
+        # git ReadFile ERROR_LOCK_VIOLATION (exit 128) even without .gitignore, while
+        # avoiding git add's ignored-pathspec error when .gitignore already ignores it.
+        is_ignored = run_git(["check-ignore", "-q", "--", LOCK_FILENAME]).returncode == 0
+        add_args = ["add", "-A", "--", "."] if is_ignored else ["add", "-A", "--", ".", f":(exclude){LOCK_FILENAME}"]
+        add_res = run_git(add_args)
         if add_res.returncode != 0:
             print(f"git add 失败: {add_res.stderr}", file=sys.stderr)
             sys.exit(1)
 
-        # Ensure the transient lock file is never staged even if .gitignore lacks it.
-        run_git(["reset", "-q", "--", LOCK_FILENAME])
+        # Only unstage .workspace.lock if it was previously tracked in the index.
+        if run_git(["ls-files", "--error-unmatch", "--", LOCK_FILENAME]).returncode == 0:
+            rst = run_git(["reset", "-q", "--", LOCK_FILENAME])
+            if rst.returncode != 0:
+                run_git(["rm", "--cached", "-q", "--", LOCK_FILENAME])
 
         diff_res = run_git(["diff", "--cached", "--quiet"])
         if diff_res.returncode == 0:
             print("无需提交：无文件变更。")
             return
 
-        commit_res = run_git(["commit", "-m", msg])
+        commit_res = run_git(["commit", "-m", clean_msg])
         if commit_res.returncode != 0:
             err_msg = commit_res.stderr.strip() or commit_res.stdout.strip()
             print(f"git commit 失败: {err_msg}", file=sys.stderr)
@@ -1391,12 +1744,14 @@ def cmd_doctor(strict: bool = False) -> None:
     cfg_path = WORKSPACE_ROOT / CONFIG_FILENAME
     if cfg_path.is_file():
         try:
-            json.loads(read_text(cfg_path))
+            parsed_cfg = json.loads(read_text(cfg_path))
+            if not isinstance(parsed_cfg, dict):
+                raise ValueError("top-level JSON must be an object")
             ok(
                 f"配置文件有效: {CONFIG_FILENAME} "
                 f"(lang={WORKSPACE_LANG}, prefix={WORKSPACE_PROJECT['prefix']}, layout={WORKSPACE_PROJECT['layout']})"
             )
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             err(f"配置文件解析失败: {cfg_path} ({exc})")
     else:
         warn(f"缺少 {CONFIG_FILENAME}，当前使用自动探测布局。")
@@ -1429,7 +1784,7 @@ def cmd_doctor(strict: bool = False) -> None:
         for line in log_text.splitlines():
             m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
             if m_row:
-                eid = m_row.group(1).upper()
+                eid = _normalize_exp_id(m_row.group(1))
                 row_ids.append(eid)
                 parts = [p.strip() for p in line.split("|")]
                 loc = parts[5] if len(parts) >= 6 else ""
@@ -1518,6 +1873,13 @@ def cmd_doctor(strict: bool = False) -> None:
 # Main CLI Router
 # -------------------------------------------------------------
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(description="Multi-Agent Workspace Hub CLI")
     parser.add_argument(
         "--version", action="version", version=f"agent-workspace {cli_version()}"
@@ -1579,9 +1941,9 @@ def main() -> None:
     inbox_list_p = inbox_sub.add_parser("list", help="列出收件箱候选条目")
     inbox_list_p.add_argument(
         "--status",
-        choices=["pending", "promoted", "all"],
+        choices=["pending", "promoted", "dismissed", "closed", "all"],
         default="all",
-        help="按状态筛选（pending/promoted/all，默认 all）",
+        help="按状态筛选（pending/promoted/dismissed/closed/all，默认 all）",
     )
 
     inbox_promote_p = inbox_sub.add_parser("promote", help="将收件箱条目原子提升为正式 EXP-XXX")

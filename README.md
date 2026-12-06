@@ -10,7 +10,7 @@
 
 **给多 Agent 用的一套共享记忆：纯文本 SSOT + 零依赖并发安全 CLI + Git 版本化。**
 
-> **Status: experiment.** 这是一个个人工作流工具的公开版本，不是有 SLA 的产品。下一次复盘：2027-02-01。用之前先看「什么时候不该用」。
+> **Status: Beta (`v0.2.1`).** 零第三方依赖的本地多 Agent 共享记忆工具，已完成 Windows / Linux 双平台文件锁、原子落盘与 UTF-8 MCP stdio 硬化；面向单机多 Agent 协作，非多租户云数据库——用之前先看「什么时候不该用」。
 
 ---
 
@@ -88,7 +88,7 @@ npx skills add MAHONGHAO1/agent-shared-workspace
   "mcpServers": {
     "agent-shared-workspace": {
       "command": "uvx",
-      "args": ["--from", "agent-shared-workspace", "agent-workspace-mcp"],
+      "args": ["agent-shared-workspace"],
       "env": {
         "AGENT_WORKSPACE_ROOT": "/path/to/your-workspace"
       }
@@ -163,6 +163,7 @@ agent-workspace commit -m "docs: 初始化工作区并沉淀 EXP-001"
 | 项目登记表 | `全局工作台.md` | `WORKSPACE.md` |
 | 经验索引与正文 | `全局复用与踩坑日志.md` | `EXPERIENCES.md` |
 | 建项规范 | `新项目创建SOP.md` | `NEW_PROJECT_SOP.md` |
+| 两阶段记忆收件箱 | `记忆收件箱.md` | `INBOX.md` |
 | 文件名映射配置 | `workspace.config.json` | `workspace.config.json` |
 
 ```text
@@ -192,7 +193,7 @@ your-workspace/
 | `exp add --title ... [--tag a,b] [--sink P001]` | 沉淀新经验，自动分配连续编号、更新计数与索引（支持下沉到项目文档） |
 | `exp update EXP-001 --note ...` | 为已有经验追加新证据（同一问题不重复开条） |
 | `inbox add --title ... [--source ...] [--tag ...]` | 两阶段缓冲：暂存待确认候选经验到 `记忆收件箱.md`（生成 `INBOX-XXX`） |
-| `inbox list [--status pending\|promoted\|all]` | 按状态筛选并列出收件箱候选条目 |
+| `inbox list [--status pending\|promoted\|dismissed\|all]` | 按状态筛选并列出收件箱候选条目 |
 | `inbox promote <INBOX-ID> [--sink ...]` | 将确认的收件箱条目原子提升为正式 `EXP-XXX` 并回写状态 |
 | `inbox dismiss <INBOX-ID> [--reason ...]` | 驳回/归档低价值或过期候选（保留审计状态，不静默删除） |
 | `project list` | 列出工作空间下所有 `Project_XXX_` / `ProjectXXX_` 项目及最大编号 |
@@ -242,7 +243,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-仓库内置 **18 项 Python unittest 端到端测试（`pytest` 共 21 项）+ 3 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
+仓库内置 **34 项 Python unittest 端到端测试 + 4 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
 - `init` 中英文骨架初始化与幂等性
 - `exp add / update / search / --tag / --list-tags`
 - `inbox add / list / promote / dismiss` 两阶段治理与重入锁验证
