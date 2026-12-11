@@ -2703,7 +2703,13 @@ def _read_staged_or_disk_text(path: Path) -> str | None:
     return read_text(path) if path.is_file() else None
 
 
+def _sh_quote(val: str) -> str:
+    return "'" + val.replace("'", "'\"'\"'") + "'"
+
+
 def _build_precommit_hook_script() -> str:
+    cli_script = _sh_quote(Path(__file__).resolve().as_posix())
+    py_exe = _sh_quote(Path(sys.executable).resolve().as_posix())
     return (
         "#!/bin/sh\n"
         f"{HOOK_MARKER}\n"
@@ -2711,8 +2717,18 @@ def _build_precommit_hook_script() -> str:
         "export PYTHONUTF8=1\n"
         "export PYTHONIOENCODING=utf-8\n"
         'WS_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"\n'
+        f"CLI_SCRIPT={cli_script}\n"
+        f"PY_EXE={py_exe}\n"
         "if command -v agent-workspace >/dev/null 2>&1; then\n"
         '  agent-workspace --workspace "$WS_ROOT" check-staged\n'
+        'elif [ -f "$CLI_SCRIPT" ]; then\n'
+        '  if [ -x "$PY_EXE" ]; then\n'
+        '    "$PY_EXE" "$CLI_SCRIPT" --workspace "$WS_ROOT" check-staged\n'
+        "  elif command -v python3 >/dev/null 2>&1; then\n"
+        '    python3 "$CLI_SCRIPT" --workspace "$WS_ROOT" check-staged\n'
+        "  else\n"
+        '    python "$CLI_SCRIPT" --workspace "$WS_ROOT" check-staged\n'
+        "  fi\n"
         "elif command -v python3 >/dev/null 2>&1; then\n"
         '  python3 -m agent_shared_workspace.cli --workspace "$WS_ROOT" check-staged\n'
         "else\n"
