@@ -158,13 +158,26 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "inbox_promote",
-        "description": "Atomically promote a confirmed INBOX-XXX item into a formal EXP-XXX entry.",
+        "description": "Atomically promote one or more confirmed INBOX-XXX items into a formal EXP-XXX entry (optionally merging or overriding tags).",
         "inputSchema": {
             "type": "object",
-            "required": ["inbox_id"],
             "properties": {
-                "inbox_id": {"type": "string", "description": "Inbox ID such as INBOX-001 or 001."},
+                "inbox_id": {"type": "string", "description": "Single Inbox ID such as INBOX-001 or 001."},
+                "inbox_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "One or more Inbox IDs to condense/promote together.",
+                },
                 "exp_type": {"type": "string", "default": "踩坑+复用方法", "description": "Experience category label."},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tags overriding inbox hashtags.",
+                },
+                "merge_into": {
+                    "type": "string",
+                    "description": "Optional existing EXP-XXX ID to merge promoted items into.",
+                },
                 "sink": {"type": "string", "description": "Optional project ID/name to sink detailed body into."},
                 "agent": {"type": "string", "default": "mcp-agent", "description": "Confirming agent or user."},
                 "title": {"type": "string", "description": "Optional title override."},
@@ -181,6 +194,17 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "inbox_id": {"type": "string", "description": "Inbox ID such as INBOX-001 or 001."},
                 "reason": {"type": "string", "default": "", "description": "Reason for dismissing the candidate."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "inbox_archive",
+        "description": "Archive promoted/dismissed INBOX-XXX items into the sibling archive markdown while reserving IDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview items to archive without modifying files."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -229,6 +253,36 @@ TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string", "description": "Project number (e.g. 001) or name substring."},
                 "status": {"type": "string", "description": "Updated status text."},
                 "entry": {"type": "string", "description": "Optional updated continuation entry pointer."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "project_audit",
+        "description": "Read-only disk usage, rebuildable cache, and SHA-256 duplicate large-file audit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Optional project number or name; omit for workspace overview."},
+                "top": {"type": "integer", "default": 10, "description": "Number of largest projects or files to show."},
+                "min_dup_mb": {"type": "number", "default": 5.0, "description": "Minimum file size in MB for SHA-256 duplicate check."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "workspace_setup",
+        "description": "Preview read-only MCP JSON and thin entry snippets for Claude, Codex, Cursor, Antigravity, or DSH.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "client": {
+                    "type": "string",
+                    "enum": ["all", "claude", "codex", "cursor", "antigravity", "dsh"],
+                    "default": "all",
+                    "description": "Target client to preview snippets for.",
+                },
+                "lang": {"type": "string", "enum": ["zh", "en"], "description": "Snippet language override."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -385,15 +439,27 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         return ["inbox", "list", f"--status={status}"]
 
     if tool_name == "inbox_promote":
-        inbox_id = _req_str(args, "inbox_id")
+        raw_ids = args.get("inbox_ids")
+        if raw_ids is not None:
+            ids = _coerce_tags(raw_ids)
+        else:
+            ids = [_req_str(args, "inbox_id")]
+        if not ids:
+            raise ArgumentValidationError("Missing required argument: 'inbox_id' or non-empty 'inbox_ids'")
         exp_type = _opt_str(args, "exp_type", "").strip() or "踩坑+复用方法"
         agent = _opt_str(args, "agent", "").strip() or "mcp-agent"
         cmd = ["inbox", "promote", f"--type={exp_type}", f"--agent={agent}"]
+        for tag in _coerce_tags(args.get("tags")):
+            cmd.append(f"--tag={tag}")
+        merge_into = _opt_str(args, "merge_into", "").strip()
+        if merge_into:
+            cmd.append(f"--merge-into={merge_into}")
         for field in ("sink", "title"):
             val = _opt_str(args, field, "").strip()
             if val:
                 cmd.append(f"--{field}={val}")
-        cmd.extend(["--", inbox_id])
+        cmd.append("--")
+        cmd.extend(ids)
         return cmd
 
     if tool_name == "inbox_dismiss":
@@ -403,6 +469,12 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         if reason:
             cmd.append(f"--reason={reason}")
         cmd.extend(["--", inbox_id])
+        return cmd
+
+    if tool_name == "inbox_archive":
+        cmd = ["inbox", "archive"]
+        if _opt_bool(args, "dry_run", False):
+            cmd.append("--dry-run")
         return cmd
 
     if tool_name == "workspace_doctor":
@@ -427,6 +499,35 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         if entry:
             cmd.append(f"--entry={entry}")
         cmd.extend(["--", project])
+        return cmd
+
+    if tool_name == "project_audit":
+        cmd = ["project", "audit"]
+        top_val = args.get("top")
+        if top_val is not None:
+            if isinstance(top_val, bool) or not isinstance(top_val, int):
+                raise ArgumentValidationError("Argument 'top' must be an integer")
+            cmd.append(f"--top={top_val}")
+        min_dup_val = args.get("min_dup_mb")
+        if min_dup_val is not None:
+            if isinstance(min_dup_val, bool) or not isinstance(min_dup_val, (int, float)):
+                raise ArgumentValidationError("Argument 'min_dup_mb' must be a number")
+            cmd.append(f"--min-dup-mb={min_dup_val}")
+        proj = _opt_str(args, "project", "").strip()
+        if proj:
+            cmd.extend(["--", proj])
+        return cmd
+
+    if tool_name == "workspace_setup":
+        client = _opt_str(args, "client", "").strip().lower() or "all"
+        if client not in ("all", "claude", "codex", "cursor", "antigravity", "dsh"):
+            raise ArgumentValidationError(f"Invalid 'client': {client!r}")
+        cmd = ["setup", f"--client={client}"]
+        lang = _opt_str(args, "lang", "").strip().lower()
+        if lang:
+            if lang not in ("zh", "en"):
+                raise ArgumentValidationError(f"Invalid 'lang': {lang!r} (expected 'zh' or 'en')")
+            cmd.append(f"--lang={lang}")
         return cmd
 
     if tool_name == "handoff_record":

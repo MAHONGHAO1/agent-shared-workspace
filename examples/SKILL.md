@@ -1,64 +1,78 @@
 ---
 name: shared-workspace
 description: >-
-  Shared memory for multiple coding agents: init workspace, query/add/update
-  tagged experiences, stage/promote/dismiss inbox candidates, record handoffs,
-  create projects by SOP, guard dirty working trees, and commit to local Git
-  with cross-process file locking.
+  Shared plain-text memory hub for multiple coding agents (Codex, Claude Code,
+  DeepSeek Harness, Antigravity). Use to initialize a workspace, search/add/update
+  tagged pitfalls and reusable lessons (EXP), create SOP-compliant projects,
+  record structured multi-agent handoffs, guard uncommitted changes, and commit
+  safely to Git with cross-process file locking.
 ---
 
-# Shared Workspace Skill（中文参考模板）
+# Shared Workspace Skill
 
-> 提示：可直接安装的完整技能包（自带 `scripts/workspace_tool.py`）位于仓库 [`skills/shared-workspace/`](../skills/shared-workspace/)。
+Keep a single plain-text Markdown memory across all coding agents, guarded by a zero-dependency CLI with cross-process file locking (`.workspace.lock`).
 
-把「共享记忆」做成可执行的并发安全 CLI，而不是让每个 Agent 每次都读一遍全局文档。
+## Tool Location
 
-## 前提
+This skill ships with a self-contained Python stdlib CLI right next to this file:
 
-- 工作空间根目录由环境变量 `AGENT_WORKSPACE_ROOT` 指定；未设置时用当前目录。
-- 工具：已安装 CLI 时直接调用 `agent-workspace <command>`；使用技能包时调用 `python <this-skill-dir>/scripts/workspace_tool.py <command>`（仅依赖 Python 标准库，内置 `.workspace.lock` 跨进程文件锁）。
-- 首次使用运行 `init --lang zh` 或 `init --lang en`，自动生成骨架文档、`记忆收件箱.md` / `INBOX.md` 与 `workspace.config.json`。
+```bash
+python <this-skill-dir>/scripts/workspace_tool.py <command>
+```
 
-## 什么时候用
+If installed via PyPI / `uvx`, you can also invoke `agent-workspace <command>` directly (or attach the MCP server via `uvx agent-shared-workspace`).
 
-| 时机 | 命令 |
+Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwise the current working directory.
+
+## When to Use Each Command
+
+| Trigger | Command |
 | --- | --- |
-| 初始化新工作空间 | `init --lang zh`（英文骨架传 `--lang en`） |
-| 排查问题、用新库、改配置前 | `exp search "关键词"` / `exp search --tag 标签`，命中后 `exp get EXP-编号` |
-| 暂存待确认的经验候选（两阶段治理） | `inbox add --title ... --source "<agent>" --tag "t1,t2" --phenomenon ... --cause ... --solution ...` |
-| 查看、提升或驳回收件箱候选 | `inbox list --status pending`（或 `--status dismissed`），确认后 `inbox promote INBOX-001` 或 `inbox dismiss INBOX-001 --reason "..."` |
-| 一键体检工作区健康状态 | `doctor`（或 `doctor --strict`） |
-| 明确验证并写入全局经验 | `exp add --title ... --tag "t1,t2" --phenomenon ... --cause ... --solution ... --criteria ...` |
-| 同一问题有新证据 | `exp update EXP-编号 --note "新证据"`，不另开条目 |
-| 阶段完成 / 暂停 / 换 Agent | `handoff <编号> --agent ... --status ... --done ... --evidence ... --todo ...` |
-| 新建项目 | `project new "名称" --owner "agent"`，不手动建目录 |
-| 任务结束 | `guard` 巡检并 `commit -m "说明"`，禁止把改动留在未提交工作树 |
+| First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
+| Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
+| Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
+| Reviewing staged inbox candidates (`promote`, `dismiss`, or `archive`) | `inbox list --status pending` (or `--status dismissed`), `inbox promote INBOX-001 INBOX-002 --tag "t1,t2"`, `inbox dismiss INBOX-003 --reason "..."`, or `inbox archive` |
+| Read-only project disk, cache & duplicate large-file audit | `project audit` (overview) or `project audit <id>` |
+| Workspace health check (config, EXP consistency, tags, bloat, index sync, Git) | `doctor` (or `doctor --strict`) |
+| Preview or write client MCP/rule configs | `setup --client all` (preview) or `setup --client codex --write` |
+| After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
+| New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
+| Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
+| Finishing a phase or handing off to another agent | `handoff <id> --agent "<name>" --status "..." --done "..." --evidence "..." --todo "..."` |
+| Before ending the session | `guard` to check dirty files, then `commit -m "..."` |
 
-## 规则
+## Operating Rules
 
-1. 所有写操作均通过 CLI 完成，依赖文件锁避免多 Agent 并发冲突。
-2. 交接只写「已完成 / 证据 / 未完成 / 下一步」，不写流水账。
-3. 经验一条一件事；项目细节用 `--sink <编号>` 下沉到项目文档，全局只留一行结论和指针。
-4. 没有新经验不要凑条目；同类问题优先 `exp update`。
+1. Always read/write shared memory through `workspace_tool.py` so cross-process locking (`msvcrt`/`fcntl`) prevents concurrent Markdown corruption and ID collisions.
+2. Prefer `inbox add` for unconfirmed findings and `inbox promote` (supports multi-ID condensation, `--tag` override, and `--merge-into EXP-XXX`) after review; use `inbox archive` to keep the inbox lean; prefer `exp update` over creating duplicate entries for the same root cause.
+3. Supports both compact (`Project_XXX_`) and configurable five-folder (`ProjectXXX_`) layouts, plus `governance.tag_policy` (`normalize` or `ascii-lower`) via `workspace.config.json`.
+4. For project-specific troubleshooting details, pass `--sink <project-id>` to keep the global index compact.
+5. `project audit` is strictly read-only — it never deletes caches or duplicates automatically.
+5. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
+6. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
 
-## 命令速查
+## Quick Command Reference
 
 ```bash
 export AGENT_WORKSPACE_ROOT=/path/to/workspace
-agent-workspace init --lang zh
-agent-workspace status --guard
-agent-workspace exp search "关键词" --tag docker
-agent-workspace exp search --list-tags
-agent-workspace exp get EXP-001
-agent-workspace exp add --title "..." --tag "docker,linux" --phenomenon "..." --cause "..." --solution "..." --criteria "..."
-agent-workspace exp update EXP-001 --note "..."
-agent-workspace inbox add --title "..." --source "antigravity" --tag "windows" --solution "..."
-agent-workspace inbox list --status pending
-agent-workspace inbox promote INBOX-001 --agent "user"
-agent-workspace inbox dismiss INBOX-002 --reason "一次性问题"
-agent-workspace doctor --strict
-agent-workspace handoff 001 --agent codex --status "..." --done "..." --evidence "..." --todo "..."
-agent-workspace project new "项目名称" --owner codex
-agent-workspace guard
-agent-workspace commit -m "docs: ..."
+python scripts/workspace_tool.py init --lang en
+python scripts/workspace_tool.py status --guard
+python scripts/workspace_tool.py exp search "docker" --tag linux
+python scripts/workspace_tool.py exp search --list-tags
+python scripts/workspace_tool.py exp get EXP-001
+python scripts/workspace_tool.py exp add --title "Non-root bind mount EACCES" --tag "docker,linux" --phenomenon "..." --cause "..." --solution "..." --criteria "..." --agent "claude-code"
+python scripts/workspace_tool.py exp update EXP-001 --note "Verified on Ubuntu 24.04" --agent "codex"
+python scripts/workspace_tool.py inbox add --title "Candidate pitfall" --source "antigravity" --tag "windows" --solution "..."
+python scripts/workspace_tool.py inbox list --status pending
+python scripts/workspace_tool.py inbox promote INBOX-001 --agent "user"
+python scripts/workspace_tool.py inbox promote INBOX-002 INBOX-003 --tag "remotion,tts" --sink 001 --agent "user"
+python scripts/workspace_tool.py inbox dismiss INBOX-004 --reason "one-off"
+python scripts/workspace_tool.py inbox archive --dry-run
+python scripts/workspace_tool.py doctor
+python scripts/workspace_tool.py project new "ApiGateway" --owner "codex"
+python scripts/workspace_tool.py project audit 001
+python scripts/workspace_tool.py setup --client all
+python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
+python scripts/workspace_tool.py guard
+python scripts/workspace_tool.py commit -m "docs: record EXP-001 and P001 handoff"
 ```

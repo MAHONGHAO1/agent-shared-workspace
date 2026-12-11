@@ -29,7 +29,7 @@ class CliCopiesAndManifestsTest(unittest.TestCase):
         m_pyproj = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
         self.assertIsNotNone(m_pyproj, "version missing from pyproject.toml")
         expected = m_pyproj.group(1)  # type: ignore[union-attr]
-        self.assertEqual(expected, "0.2.1")
+        self.assertEqual(expected, "0.3.0")
 
         # Verify all three console script entrypoints exist in pyproject.toml
         for script_name in ("agent-shared-workspace", "agent-workspace", "agent-workspace-mcp"):
@@ -73,7 +73,7 @@ class CliCopiesAndManifestsTest(unittest.TestCase):
             cwd=ROOT,
             text=True,
         )
-        self.assertEqual(output.strip(), "agent-workspace 0.2.1")
+        self.assertEqual(output.strip(), "agent-workspace 0.3.0")
 
         # Load standalone workspace_tool.py with __package__ = None and mock importlib.metadata.version
         spec = importlib.util.spec_from_file_location("workspace_tool_standalone", ROOT / "src" / "workspace_tool.py")

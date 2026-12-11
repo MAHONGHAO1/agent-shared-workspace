@@ -187,25 +187,28 @@ your-workspace/
 | `init [--lang zh\|en] [--no-git]` | 幂等初始化骨架文档、配置文件、`.gitignore` 与 Git（不覆盖已有文件） |
 | `status [--guard]` | 查看进行中项目与 Git 状态；加 `--guard` 在有未提交改动时返回退出码 1 |
 | `guard` | 轻量未提交巡检：干净返回 0，有未提交改动打印提醒并返回 1 |
-| `doctor [--strict]` | 只读全面体检：配置文件、核心文档、`EXP` 计数与正文一致性、收件箱积压、项目重号与 `.workspace.lock` 忽略保护 |
+| `doctor [--strict]` | 只读全面体检：配置文件、核心文档、`EXP` 计数与正文一致性、标签规范、日志体积、收件箱积压、索引同步、异常编码子目录与 `.workspace.lock` 忽略保护 |
 | `exp search [关键词] [--tag 标签] [--list-tags]` | 按关键词、标签或组合检索经验，或列出全部标签统计 |
 | `exp get EXP-001` | 查看指定经验的索引与正文详情（已下沉条目会提示目标路径） |
 | `exp add --title ... [--tag a,b] [--sink P001]` | 沉淀新经验，自动分配连续编号、更新计数与索引（支持下沉到项目文档） |
 | `exp update EXP-001 --note ...` | 为已有经验追加新证据（同一问题不重复开条） |
 | `inbox add --title ... [--source ...] [--tag ...]` | 两阶段缓冲：暂存待确认候选经验到 `记忆收件箱.md`（生成 `INBOX-XXX`） |
 | `inbox list [--status pending\|promoted\|dismissed\|all]` | 按状态筛选并列出收件箱候选条目 |
-| `inbox promote <INBOX-ID> [--sink ...]` | 将确认的收件箱条目原子提升为正式 `EXP-XXX` 并回写状态 |
-| `inbox dismiss <INBOX-ID> [--reason ...]` | 驳回/归档低价值或过期候选（保留审计状态，不静默删除） |
+| `inbox promote <INBOX-ID...> [--tag ...] [--merge-into EXP-XXX] [--sink ...]` | 原子提升单条或多条收件箱条目为正式 `EXP-XXX`（支持标签覆盖、并入已有经验与项目下沉） |
+| `inbox dismiss <INBOX-ID> [--reason ...]` | 驳回/关闭低价值或过期候选（保留审计状态，不静默删除） |
+| `inbox archive [--dry-run]` | 将已提升/已驳回条目迁出到同目录归档文件，收件箱保持轻量且后续编号不撞车 |
 | `project list` | 列出工作空间下所有 `Project_XXX_` / `ProjectXXX_` 项目及最大编号 |
 | `project new <名称> --owner <agent>` | 按配置模板（默认 `compact` 或 `five_folders`）建目录并自动登记 |
 | `project update <编号> --status ...` | 同步更新项目说明与全局登记表状态 |
+| `project audit [编号] [--top 10] [--min-dup-mb 5]` | 只读磁盘体检：排查全工作空间或单项目的可重建缓存（`node_modules`/`.venv`/`.remotion`）与 SHA-256 重复大文件 |
 | `handoff <编号> --agent ... --status ... --done ...` | 写入结构化交接，并原子同步项目文档与登记表 |
+| `setup [--client all\|claude\|codex\|cursor\|antigravity\|dsh] [--write]` | 外部上手向导：默认只读预览各端 MCP JSON 与薄入口配置，显式加 `--write` 带 `.bak` 备份幂等写入 |
 | `commit -m <说明>` | 暂存并提交工作空间改动（自动排除临时锁文件 `.workspace.lock`） |
 
 ## 核心可靠性机制
 
 1. **跨进程可重入文件锁（零外部依赖）**：所有写操作（`init` / `exp add` / `exp update` / `inbox add` / `inbox promote` / `inbox dismiss` / `project new` / `project update` / `handoff` / `commit`）统一获取 `.workspace.lock` 排他锁（Windows 用 `msvcrt.locking`，Linux/macOS 用 `fcntl.flock`）。多 Agent 并发写自动排队串行，杜绝编号碰撞和 Markdown 撕裂；超时默认 10s（可通过 `AGENT_WORKSPACE_LOCK_TIMEOUT` 调整），且同进程嵌套调用可重入不死锁。
-2. **两阶段记忆防污染（`inbox`）与体检（`doctor`）**：Agent 默认把未充分验证的发现先用 `inbox add` 放入收件箱，人确认后再 `inbox promote` 转正或 `inbox dismiss` 驳回；`doctor` 一键巡检索引一致性与收件箱积压。
+2. **两阶段记忆防污染与归档瘦身（`inbox` + `doctor`）**：Agent 默认把未充分验证的发现先用 `inbox add` 放入收件箱，人确认后再 `inbox promote`（支持多条合并、`--merge-into` 与 `--tag` 覆盖）或 `inbox dismiss` 驳回，定期运行 `inbox archive` 归档瘦身；写入时默认自动转小写并对非 ASCII 标签给提示，也可在 `workspace.config.json` 配置 `governance.tag_policy = "ascii-lower"` 开启严格门禁。`doctor` 一键巡检索引一致性、标签合规、日志体积与收件箱归档提示。
 3. **可配置目录模板（`workspace.config.json`）**：支持 `project.prefix`（`Project_` 或 `Project`）、`project.layout`（`compact` 或 `five_folders` 五目录标准结构）以及自定义 `handoff_relpath` / `sink_relpath` / `files.inbox`。
 4. **脏工作树守卫（`guard` / `status --guard`）**：配合 shell hook 或 Agent 收尾约定，防止改完忘记 `commit`。
 5. **标签不破坏原表格**：`--tag` 以 `#tag` 形式写入标题与正文元数据，保持原有 5 列 Markdown 表格完全向后兼容，人工 `grep` 同样直接命中。
@@ -243,11 +246,12 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-仓库内置 **34 项 Python unittest 端到端测试 + 4 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
+仓库内置 **39 项 Python unittest 端到端测试 + 4 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
 - `init` 中英文骨架初始化与幂等性
-- `exp add / update / search / --tag / --list-tags`
-- `inbox add / list / promote / dismiss` 两阶段治理与重入锁验证
-- `project new / handoff / status / guard / doctor / commit`（含 `five_folders` 与混合项目前缀兼容）
+- `exp add / update / search / --tag / --list-tags`（含小写归一与 `tag_policy=ascii-lower` 严格门禁）
+- `inbox add / list / promote（多条合并、并入已有 EXP、下沉）/ dismiss / archive` 两阶段闭环与重入锁验证
+- `project new / audit / handoff / status / guard / doctor / commit`（含 `five_folders` 兼容、重复大文件 SHA-256 体检与深度健康检查）
+- `setup` 多端接入向导（只读预览与 `--write` 备份幂等写入）
 - **8 进程真实并发写压测**（验证文件锁串行化与编号连续无损）
 - **锁持有超时退出验证**
 - **MCP stdio JSON-RPC 全生命周期测试**（`initialize` / `tools/list` / `tools/call`）与多渠道清单同步校验

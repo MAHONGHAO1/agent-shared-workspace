@@ -9,7 +9,7 @@
     {
       "name": "agent-shared-workspace",
       "description": "Shared memory hub for Codex, Claude Code, DeepSeek Harness, and Antigravity: Markdown SSOT + concurrency-safe CLI + zero-dependency MCP server.",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "author": {
         "name": "MAHONGHAO1"
       },

@@ -160,25 +160,28 @@ agent-workspace commit -m "docs: initialize workspace and log EXP-001"
 | `init [--lang zh\|en] [--no-git]` | Idempotently scaffold docs, `workspace.config.json`, `.gitignore`, and Git |
 | `status [--guard]` | Show active projects and Git status; `--guard` exits with code 1 if dirty |
 | `guard` | Lightweight dirty-tree check (exit 0 when clean, exit 1 when dirty) |
-| `doctor [--strict]` | Read-only health check for config, core docs, EXP consistency, inbox backlog, duplicate project IDs, and `.workspace.lock` guard |
+| `doctor [--strict]` | Read-only health check for config, core docs, EXP consistency, tag hygiene, log bloat, inbox backlog/archive, index sync, malformed subdirs, and `.workspace.lock` guard |
 | `exp search [query] [--tag t] [--list-tags]` | Search experiences by keyword/tag or list all tags with counts |
 | `exp get EXP-001` | Inspect index metadata and full entry body (or sink path) |
 | `exp add --title ... [--tag a,b] [--sink 001]` | Append a new experience with auto-incremented ID and index update |
 | `exp update EXP-001 --note ...` | Append new evidence to an existing experience instead of duplicating |
 | `inbox add --title ... [--source ...] [--tag ...]` | Stage an unconfirmed candidate lesson in `INBOX.md` / `记忆收件箱.md` (`INBOX-XXX`) |
 | `inbox list [--status pending\|promoted\|dismissed\|all]` | List staged inbox candidates filtered by status |
-| `inbox promote <INBOX-ID> [--sink ...]` | Atomically promote a confirmed inbox item into a formal `EXP-XXX` entry |
-| `inbox dismiss <INBOX-ID> [--reason ...]` | Dismiss/archive a low-value or obsolete inbox item while keeping audit trail |
+| `inbox promote <INBOX-ID...> [--tag ...] [--merge-into EXP-XXX] [--sink ...]` | Atomically promote one or more confirmed inbox items into a formal `EXP-XXX` (or merge into an existing one) |
+| `inbox dismiss <INBOX-ID> [--reason ...]` | Dismiss a low-value or obsolete inbox item while keeping audit trail |
+| `inbox archive [--dry-run]` | Move promoted/dismissed entries into a sibling archive file while reserving ID numbers |
 | `project list` | List all `Project_XXX_*` and `ProjectXXX_*` directories and highest ID |
 | `project new <name> --owner <agent>` | Create a project directory (supports `compact` or `five_folders` layout), initialize docs, and register it |
 | `project update <id> --status ...` | Sync status to both project metadata and workspace board |
+| `project audit [id] [--top 10] [--min-dup-mb 5]` | Read-only disk audit: report project sizes, rebuildable caches, and SHA-256 duplicate large files |
 | `handoff <id> --agent ... --status ... --done ...` | Append a handoff record and atomically update project metadata and board |
+| `setup [--client all\|claude\|codex\|cursor\|antigravity\|dsh] [--write]` | Onboarding wizard: previews MCP JSON + thin snippets by default; `--write` updates configs idempotently with `.bak` backup |
 | `commit -m <message>` | Stage and commit workspace changes (automatically excludes `.workspace.lock`) |
 
 ## Built-in Safeguards
 
 - **Cross-process Reentrant File Lock**: All write commands (`init`, `exp`, `inbox`, `project`, `handoff`, `commit`) acquire `.workspace.lock` using `msvcrt.locking` on Windows and `fcntl.flock` on Linux/macOS. Concurrent agents serialize cleanly with zero ID collisions or torn Markdown. Timeout defaults to 10s (`AGENT_WORKSPACE_LOCK_TIMEOUT` to override).
-- **Two-stage Memory Inbox & Health Check (`inbox` + `doctor`)**: Agents stage unconfirmed findings via `inbox add`, review and promote (`inbox promote`) or dismiss (`inbox dismiss`), and run `doctor` to catch index drift, backlog buildup, or missing lock ignores.
+- **Two-stage Memory Inbox, Archive & Health Check (`inbox` + `doctor`)**: Agents stage unconfirmed findings via `inbox add`, review and promote (`inbox promote`, supporting multi-ID condensation, `--tag` override, and `--merge-into`), dismiss (`inbox dismiss`), and run `inbox archive` to keep the active inbox lean. Tags normalize to lowercase automatically (set `governance.tag_policy: "ascii-lower"` in `workspace.config.json` to enforce strict ASCII lowercase tags). `doctor` catches index drift, tag issues, log bloat, missing project index entries, and lock ignore gaps.
 - **Configurable Layout (`workspace.config.json`)**: Customize filenames (`files.inbox`, `files.index`, etc.) and project structure (`project.prefix`, `project.layout: "compact" | "five_folders"`, `handoff_relpath`, `sink_relpath`).
 - **Dirty-Tree Guard**: `guard` and `status --guard` return exit code `1` whenever uncommitted edits remain, suitable for shell hooks or end-of-session checks.
 
@@ -215,7 +218,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-**34 Python unittest end-to-end tests + 4 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + doctor health checks**, and a full **MCP stdio JSON-RPC lifecycle test** (both NDJSON and `Content-Length` framing).
+**39 Python unittest end-to-end tests + 4 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **two-stage inbox + archive + `tag_policy` checks**, **read-only `project audit` (cache + SHA-256 duplicates)**, **`setup` preview/backup-write checks**, **`doctor` health checks**, and a full **MCP stdio JSON-RPC lifecycle test** (both NDJSON and `Content-Length` framing).
 
 ## License
 
