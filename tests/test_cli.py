@@ -967,6 +967,118 @@ class WorkspaceCliTest(unittest.TestCase):
             self.assertIn("agent-shared-workspace", mcp_data["mcpServers"])
             self.assertEqual(mcp_data["mcpServers"]["agent-shared-workspace"]["command"], "uvx")
 
+    def test_exp_add_clean_human_title_and_body_tag_search(self) -> None:
+        res = self.run_tool(
+            "exp", "add",
+            "--title", "干净中文标题 #Remotion",
+            "--tag", "TTS,Short-Video",
+            "--solution", "分离标题与标签",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        log = (self.root / "全局复用与踩坑日志.md").read_text(encoding="utf-8")
+        index_line = next(ln for ln in log.splitlines() if ln.startswith("| EXP-001 |"))
+        self.assertIn("干净中文标题", index_line)
+        self.assertNotIn("#remotion", index_line)
+        self.assertNotIn("#tts", index_line)
+        self.assertIn("- 标签：#tts #short-video #remotion", log)
+
+        by_tag = self.run_tool("exp", "search", "--tag", "remotion")
+        self.assertEqual(by_tag.returncode, 0, by_tag.stderr)
+        self.assertIn("EXP-001", by_tag.stdout)
+
+        tags_out = self.run_tool("exp", "search", "--list-tags")
+        self.assertIn("#remotion (1)", tags_out.stdout)
+        self.assertIn("#tts (1)", tags_out.stdout)
+
+    def test_digest_preview_write_and_json(self) -> None:
+        import json
+
+        self.run_tool("project", "new", "视频实验", "--owner", "codex")
+        self.run_tool("exp", "add", "--title", "渲染采样黑屏修复", "--tag", "remotion,webgl", "--solution", "启用 ANGLE")
+        self.run_tool("exp", "add", "--title", "Word 封面保留下划线", "--tag", "docx,ooxml", "--solution", "深拷贝 XML")
+
+        overview_path = self.root / "工作空间可读总览.md"
+        preview = self.run_tool("digest")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("工作空间可读总览", preview.stdout)
+        self.assertIn("短视频与音视频渲染", preview.stdout)
+        self.assertIn("渲染采样黑屏修复", preview.stdout)
+        self.assertFalse(overview_path.exists())
+
+        written = self.run_tool("digest", "--write")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.assertTrue(overview_path.is_file())
+        text = overview_path.read_text(encoding="utf-8")
+        self.assertIn("EXP-001", text)
+        self.assertIn("EXP-002", text)
+
+        js = self.run_tool("digest", "--json")
+        self.assertEqual(js.returncode, 0, js.stderr)
+        payload = json.loads(js.stdout)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["command"], "digest")
+        self.assertEqual(payload["summary"]["exp_count"], 2)
+
+    def test_brief_privacy_exclusion_budget_and_json(self) -> None:
+        import json
+
+        self.run_tool("project", "new", "隐私验证项目", "--owner", "antigravity")
+        self.run_tool(
+            "handoff", "001",
+            "--agent", "antigravity",
+            "--status", "进行中",
+            "--done", "完成双视图交接验证",
+            "--todo", "准备阶段验收",
+        )
+        self.run_tool("exp", "add", "--title", "Windows 编码坑", "--tag", "windows", "--solution", "强制 UTF-8")
+        (self.root / "用户工作方式与偏好记忆.md").write_text(
+            "# 偏好\n\n## 一、核心偏好\n- 优先中文沟通，简洁直接。\n\n## 二、已压缩历史\n- SHOULD_SKIP\n",
+            encoding="utf-8",
+        )
+        (self.root / "用户个人背景档案.md").write_text(
+            "# 个人隐私\n- PRIVATE_HOME_ADDRESS_SENTINEL\n",
+            encoding="utf-8",
+        )
+
+        brief_res = self.run_tool("brief", "--project", "001", "--budget", "900")
+        self.assertEqual(brief_res.returncode, 0, brief_res.stderr)
+        self.assertLessEqual(len(brief_res.stdout.strip()), 905)
+        self.assertIn("完成双视图交接验证", brief_res.stdout)
+        self.assertNotIn("PRIVATE_HOME_ADDRESS_SENTINEL", brief_res.stdout)
+        self.assertNotIn("SHOULD_SKIP", brief_res.stdout)
+
+        brief_json = self.run_tool("brief", "--project", "001", "--budget", "3000", "--json")
+        self.assertEqual(brief_json.returncode, 0, brief_json.stderr)
+        data = json.loads(brief_json.stdout)
+        self.assertEqual(data["command"], "brief")
+        self.assertNotIn("PRIVATE_HOME_ADDRESS_SENTINEL", brief_json.stdout)
+        self.assertIn("用户个人背景档案.md", data["privacy_excluded_files"])
+        self.assertTrue(data["target_project"]["dir"].startswith("Project_001"))
+
+    def test_unified_json_outputs_across_read_commands(self) -> None:
+        import json
+
+        self.run_tool("init", "--lang", "zh")
+        self.run_tool("project", "new", "JSON验证", "--owner", "codex")
+        self.run_tool("exp", "add", "--title", "JSON测试经验", "--tag", "json,ci", "--solution", "输出结构化JSON")
+        self.run_tool("inbox", "add", "--title", "JSON待审条目", "--source", "codex", "--tag", "json")
+
+        for args in (
+            ("status", "--json"),
+            ("doctor", "--json"),
+            ("exp", "search", "--tag", "json", "--json"),
+            ("exp", "search", "--list-tags", "--json"),
+            ("exp", "get", "EXP-001", "--json"),
+            ("inbox", "list", "--json"),
+            ("project", "list", "--json"),
+            ("project", "audit", "--json"),
+        ):
+            res = self.run_tool(*args)
+            self.assertEqual(res.returncode, 0, f"{args} failed: {res.stderr}")
+            parsed = json.loads(res.stdout)
+            self.assertEqual(parsed["schema_version"], 1)
+            self.assertIn("workspace_root", parsed)
+
 
 if __name__ == "__main__":
     unittest.main()

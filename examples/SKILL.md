@@ -33,6 +33,8 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
 | Reviewing staged inbox candidates (`promote`, `dismiss`, or `archive`) | `inbox list --status pending` (or `--status dismissed`), `inbox promote INBOX-001 INBOX-002 --tag "t1,t2"`, `inbox dismiss INBOX-003 --reason "..."`, or `inbox archive` |
 | Read-only project disk, cache & duplicate large-file audit | `project audit` (overview) or `project audit <id>` |
+| Cold-start context packet for Agents (privacy-safe) | `brief [--project 001] [--budget 3000] [--json]` |
+| Human-readable workspace overview & topic pitfall map | `digest [--write] [--days 7]` |
 | Workspace health check (config, EXP consistency, tags, bloat, index sync, Git) | `doctor` (or `doctor --strict`) |
 | Preview or write client MCP/rule configs | `setup --client all` (preview) or `setup --client codex --write` |
 | After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
@@ -56,7 +58,9 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 ```bash
 export AGENT_WORKSPACE_ROOT=/path/to/workspace
 python scripts/workspace_tool.py init --lang en
-python scripts/workspace_tool.py status --guard
+python scripts/workspace_tool.py brief --project 001 --budget 3000
+python scripts/workspace_tool.py digest --write
+python scripts/workspace_tool.py status --guard --json
 python scripts/workspace_tool.py exp search "docker" --tag linux
 python scripts/workspace_tool.py exp search --list-tags
 python scripts/workspace_tool.py exp get EXP-001

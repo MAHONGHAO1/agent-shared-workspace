@@ -53,6 +53,8 @@ DEFAULT_FILES_ZH = {
     "log": "全局复用与踩坑日志.md",
     "sop": "新项目创建SOP.md",
     "inbox": "记忆收件箱.md",
+    "digest": "",
+    "preferences": "",
     "index": "",
 }
 
@@ -62,7 +64,15 @@ DEFAULT_FILES_EN = {
     "log": "EXPERIENCES.md",
     "sop": "NEW_PROJECT_SOP.md",
     "inbox": "INBOX.md",
+    "digest": "",
+    "preferences": "",
     "index": "",
+}
+
+PRIVACY_EXCLUDED_FILENAMES = {
+    "用户个人背景档案.md",
+    "PERSONAL_PROFILE.md",
+    "PRIVATE_PROFILE.md",
 }
 
 DEFAULT_PROJECT_CFG = {
@@ -116,7 +126,7 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
             defaults = DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH
             files = dict(defaults)
             if isinstance(data.get("files"), dict):
-                for key in ("agents", "board", "log", "sop", "inbox", "inbox_archive", "index"):
+                for key in ("agents", "board", "log", "sop", "inbox", "inbox_archive", "digest", "preferences", "index"):
                     val = data["files"].get(key)
                     if isinstance(val, str) and val.strip():
                         files[key] = val.strip()
@@ -177,6 +187,24 @@ def _resolve_inbox_archive_path(root: Path, lang: str, files: dict[str, str], in
     return inbox_path.with_name(f"{inbox_path.stem}_归档{inbox_path.suffix}")
 
 
+def _resolve_digest_path(root: Path, lang: str, files: dict[str, str], board_path: Path) -> Path:
+    custom = files.get("digest", "").strip()
+    if custom:
+        return root / custom
+    if lang == "en":
+        return board_path.with_name("WORKSPACE_OVERVIEW.md")
+    return board_path.with_name("工作空间可读总览.md")
+
+
+def _resolve_preferences_path(root: Path, lang: str, files: dict[str, str], board_path: Path) -> Path:
+    custom = files.get("preferences", "").strip()
+    if custom:
+        return root / custom
+    if lang == "en":
+        return board_path.with_name("PREFERENCES.md")
+    return board_path.with_name("用户工作方式与偏好记忆.md")
+
+
 WORKSPACE_ROOT = resolve_workspace_root()
 WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT = load_workspace_config(WORKSPACE_ROOT)
 WORKSPACE_GOVERNANCE = load_governance_config(WORKSPACE_ROOT)
@@ -189,8 +217,21 @@ SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
 AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
 GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
 GLOBAL_INBOX_ARCHIVE = _resolve_inbox_archive_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_INBOX)
+GLOBAL_DIGEST = _resolve_digest_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
+GLOBAL_PREFERENCES = _resolve_preferences_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
 GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
 LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
+
+
+def _emit_json(command: str, ok: bool, data: dict[str, Any]) -> None:
+    payload = {
+        "schema_version": 1,
+        "command": command,
+        "workspace_root": str(WORKSPACE_ROOT),
+        "ok": ok,
+        **data,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
 AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
 GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
@@ -465,7 +506,7 @@ def validate_tags(tags: list[str], policy: str | None = None) -> list[str]:
 def extract_hashtags(text: str) -> list[str]:
     """Extract #tag tokens from markdown text without matching markdown headings."""
     tags: list[str] = []
-    for match in re.finditer(r"(?:^|[\s（(\[|，,])#([^\s#|,，。）)\]]+)", text):
+    for match in re.finditer(r"(?:^|[\s（(\[|，,：:])#([^\s#|,，。）)\]]+)", text):
         tag = match.group(1).strip()
         if tag and not re.fullmatch(r"\d+", tag):
             tags.append(tag)
@@ -709,100 +750,37 @@ def get_max_exp_id() -> int:
     return max_id
 
 
-def cmd_exp_list_tags() -> None:
+def _load_exp_entries() -> list[dict[str, Any]]:
+    """Parse GLOBAL_LOG + sunk files into structured human/machine-ready EXP entries."""
     if not GLOBAL_LOG.exists():
-        print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
-        sys.exit(1)
-
+        return []
     content = read_text(GLOBAL_LOG)
-    tags_by_exp: dict[str, set[str]] = {}
-    display_name: dict[str, str] = {}
-    index_locations: dict[str, str] = {}
-
-    for line in content.splitlines():
-        m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
-        if m_row:
-            eid = _normalize_exp_id(m_row.group(1))
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) >= 6:
-                index_locations[eid] = parts[5]
-            bucket = tags_by_exp.setdefault(eid, set())
-            for tag in extract_hashtags(line):
-                key = tag.lower()
-                bucket.add(key)
-                display_name.setdefault(key, tag)
-
-    for eid, sec in _extract_exp_sections(content).items():
-        bucket = tags_by_exp.setdefault(eid, set())
-        for sec_line in sec.splitlines():
-            if sec_line.startswith("### ") or sec_line.startswith("## ") or sec_line.startswith("- 标签：") or sec_line.startswith("- Tags:"):
-                for tag in extract_hashtags(sec_line):
-                    key = tag.lower()
-                    bucket.add(key)
-                    display_name.setdefault(key, tag)
-
-    for eid, (_sfile, sec) in _collect_sunk_sections(index_locations).items():
-        bucket = tags_by_exp.setdefault(eid, set())
-        for sec_line in sec.splitlines():
-            if sec_line.startswith("### ") or sec_line.startswith("## ") or sec_line.startswith("- 标签：") or sec_line.startswith("- Tags:"):
-                for tag in extract_hashtags(sec_line):
-                    key = tag.lower()
-                    bucket.add(key)
-                    display_name.setdefault(key, tag)
-
-    counts: dict[str, int] = {}
-    for tag_set in tags_by_exp.values():
-        for key in tag_set:
-            counts[key] = counts.get(key, 0) + 1
-
-    if not counts:
-        print("当前暂无已登记标签。使用 `exp add --tag <标签>` 为经验打标。")
-        return
-
-    print("=== 经验标签统计 ===")
-    for key, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
-        print(f"#{display_name[key]} ({cnt})")
-
-
-def cmd_exp_search(query: str = "", raw_tags: list[str] | None = None, list_tags: bool = False) -> None:
-    if list_tags:
-        cmd_exp_list_tags()
-        return
-
-    tags = parse_tags(raw_tags)
-    if not query and not tags:
-        print("错误: 请至少提供检索关键词或 --tag 标签。", file=sys.stderr)
-        sys.exit(1)
-
-    if not GLOBAL_LOG.exists():
-        print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
-        sys.exit(1)
-
-    content = read_text(GLOBAL_LOG)
-
-    cond_parts: list[str] = []
-    if query:
-        cond_parts.append(f"关键词: '{query}'")
-    if tags:
-        cond_parts.append("标签: " + " ".join(f"#{t}" for t in tags))
-    print(f"=== 搜索踩坑与复用经验 ({'，'.join(cond_parts)}) ===")
-
     ordered_ids: list[str] = []
     seen_ids: set[str] = set()
-    index_rows: dict[str, str] = {}
+    rows_meta: dict[str, dict[str, str]] = {}
     index_locations: dict[str, str] = {}
 
     for line in content.splitlines():
         m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
-        if m_row:
-            eid = _normalize_exp_id(m_row.group(1))
-            index_rows[eid] = line
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) >= 6:
-                index_locations[eid] = parts[5]
-            if eid not in seen_ids:
-                seen_ids.add(eid)
-                ordered_ids.append(eid)
+        if not m_row:
+            continue
+        eid = _normalize_exp_id(m_row.group(1))
+        parts = [p.strip() for p in line.split("|")]
+        date_str = parts[2] if len(parts) > 2 else ""
+        exp_type = parts[3] if len(parts) > 3 else ""
+        title_raw = parts[4] if len(parts) > 4 else ""
+        location = parts[5] if len(parts) > 5 else ""
+        rows_meta[eid] = {
+            "row": line,
+            "date": date_str,
+            "type": exp_type,
+            "title_raw": title_raw,
+            "location": location,
+        }
+        index_locations[eid] = location
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            ordered_ids.append(eid)
 
     body_sections = _extract_exp_sections(content)
     for eid in body_sections:
@@ -816,40 +794,151 @@ def cmd_exp_search(query: str = "", raw_tags: list[str] | None = None, list_tags
             seen_ids.add(eid)
             ordered_ids.append(eid)
 
-    q_lower = query.lower()
-    matches = 0
+    entries: list[dict[str, Any]] = []
     for eid in ordered_ids:
-        row_line = index_rows.get(eid, "")
+        meta = rows_meta.get(eid, {})
+        row_line = meta.get("row", "")
         body_sec = body_sections.get(eid, "")
         sunk_info = sunk_sections.get(eid)
         sunk_sec = sunk_info[1] if sunk_info else ""
+        detail_sec = sunk_sec or body_sec
 
-        combined_text = "\n".join(part for part in (row_line, body_sec, sunk_sec) if part)
+        title_raw = meta.get("title_raw", "")
+        if not title_raw and detail_sec:
+            first_hdr = detail_sec.splitlines()[0]
+            title_raw = re.sub(rf"^###?\s+{re.escape(eid)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s*\|?\s*)", "", first_hdr).strip()
+        title_clean = _strip_hashtags(title_raw) or title_raw
+
+        tag_sources: list[str] = []
+        if row_line:
+            tag_sources.append(row_line)
+        for sec_line in detail_sec.splitlines():
+            if sec_line.startswith("### ") or sec_line.startswith("## ") or sec_line.startswith("- 标签：") or sec_line.startswith("- Tags:"):
+                tag_sources.append(sec_line)
+        tags = sorted({t.lower() for src in tag_sources for t in extract_hashtags(src)})
+
+        entries.append(
+            {
+                "id": eid,
+                "date": meta.get("date", ""),
+                "type": meta.get("type", ""),
+                "title": title_clean,
+                "title_raw": title_raw,
+                "location": meta.get("location", "正文"),
+                "tags": tags,
+                "row": row_line,
+                "body": detail_sec,
+            }
+        )
+    return entries
+
+
+def cmd_exp_list_tags(json_output: bool = False) -> None:
+    if not GLOBAL_LOG.exists():
+        print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
+        sys.exit(1)
+
+    counts: dict[str, int] = {}
+    for item in _load_exp_entries():
+        for tag in item["tags"]:
+            counts[tag] = counts.get(tag, 0) + 1
+
+    sorted_tags = sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+    if json_output:
+        _emit_json(
+            "exp search --list-tags",
+            True,
+            {"tags": [{"tag": k, "count": c} for k, c in sorted_tags]},
+        )
+        return
+
+    if not sorted_tags:
+        print("当前暂无已登记标签。使用 `exp add --tag <标签>` 为经验打标。")
+        return
+
+    print("=== 经验标签统计 ===")
+    for key, cnt in sorted_tags:
+        print(f"#{key} ({cnt})")
+
+
+def cmd_exp_search(
+    query: str = "",
+    raw_tags: list[str] | None = None,
+    list_tags: bool = False,
+    json_output: bool = False,
+) -> None:
+    if list_tags:
+        cmd_exp_list_tags(json_output=json_output)
+        return
+
+    tags = parse_tags(raw_tags)
+    if not query and not tags:
+        print("错误: 请至少提供检索关键词或 --tag 标签。", file=sys.stderr)
+        sys.exit(1)
+
+    if not GLOBAL_LOG.exists():
+        print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
+        sys.exit(1)
+
+    entries = _load_exp_entries()
+    q_lower = query.lower()
+    matched_items: list[dict[str, Any]] = []
+    for item in entries:
+        combined_text = "\n".join(part for part in (item["row"], item["body"]) if part)
         q_ok = (not q_lower) or (q_lower in combined_text.lower())
-        t_ok = text_matches_tags(combined_text, tags)
-        if not (q_ok and t_ok):
-            continue
+        t_ok = (not tags) or all(req in item["tags"] for req in tags)
+        if q_ok and t_ok:
+            matched_items.append(item)
 
-        matches += 1
+    if json_output:
+        _emit_json(
+            "exp search",
+            True,
+            {
+                "query": query,
+                "tags": tags,
+                "count": len(matched_items),
+                "matches": [
+                    {
+                        "id": it["id"],
+                        "date": it["date"],
+                        "type": it["type"],
+                        "title": it["title"],
+                        "location": it["location"],
+                        "tags": it["tags"],
+                    }
+                    for it in matched_items
+                ],
+            },
+        )
+        return
+
+    cond_parts: list[str] = []
+    if query:
+        cond_parts.append(f"关键词: '{query}'")
+    if tags:
+        cond_parts.append("标签: " + " ".join(f"#{t}" for t in tags))
+    print(f"=== 搜索踩坑与复用经验 ({'，'.join(cond_parts)}) ===")
+
+    for item in matched_items:
+        row_line = item["row"]
+        detail_src = item["body"]
         if row_line:
             print(row_line)
-            if q_lower and q_lower not in row_line.lower():
-                detail_src = sunk_sec or body_sec
-                if detail_src:
-                    snippet = "\n".join(detail_src.splitlines()[:6])
-                    print(f"{snippet}\n---")
-        else:
-            detail_src = body_sec or sunk_sec
+            if q_lower and q_lower not in row_line.lower() and detail_src:
+                snippet = "\n".join(detail_src.splitlines()[:6])
+                print(f"{snippet}\n---")
+        elif detail_src:
             snippet = "\n".join(detail_src.splitlines()[:10])
             print(f"\n{snippet}\n---")
 
-    if matches == 0:
+    if not matched_items:
         print("无匹配经验条目。")
     else:
-        print(f"\n共找到 {matches} 条匹配记录。使用 'exp get EXP-xxx' 查看具体详情。")
+        print(f"\n共找到 {len(matched_items)} 条匹配记录。使用 'exp get EXP-xxx' 查看具体详情。")
 
 
-def cmd_exp_get(exp_id: str) -> None:
+def cmd_exp_get(exp_id: str, json_output: bool = False) -> None:
     exp_id = _normalize_exp_id(exp_id)
 
     if not GLOBAL_LOG.exists():
@@ -860,12 +949,13 @@ def cmd_exp_get(exp_id: str) -> None:
     lines = content.splitlines()
 
     found_index = False
+    index_row = ""
     location = None
     row_pat = re.compile(rf"^\|\s*{re.escape(exp_id)}\s*\|")
     for line in lines:
         if row_pat.match(line):
-            print(f"【索引登记】: {line}")
             found_index = True
+            index_row = line
             parts = [p.strip() for p in line.split("|")]
             if len(parts) >= 6:
                 location = parts[5]
@@ -873,24 +963,53 @@ def cmd_exp_get(exp_id: str) -> None:
 
     body_sections = _extract_exp_sections(content)
     found_body = False
+    body_text = ""
+    sunk_path_str = ""
     if exp_id in body_sections:
-        print(body_sections[exp_id])
         found_body = True
+        body_text = body_sections[exp_id]
 
     if not found_body and location and ("下沉" in location or "sunk" in location.lower()):
-        print(f"\n该条目细节已下沉至项目文档: {location}")
         sink_file = _resolve_sunk_file(location)
-        if sink_file is not None and sink_file.is_file():
-            sunk_sections = _extract_exp_sections(read_text(sink_file))
-            if exp_id in sunk_sections:
-                print(f"\n{sunk_sections[exp_id]}")
-                found_body = True
+        if sink_file is not None:
+            sunk_path_str = str(sink_file)
+            if sink_file.is_file():
+                sunk_sections = _extract_exp_sections(read_text(sink_file))
+                if exp_id in sunk_sections:
+                    body_text = sunk_sections[exp_id]
+                    found_body = True
 
     if not found_index and not found_body:
         print(f"错误: 未找到经验条目 {exp_id}。", file=sys.stderr)
         sys.exit(1)
 
-    if found_index and not found_body and not (location and ("下沉" in location or "sunk" in location.lower())):
+    if json_output:
+        entry_meta = next((it for it in _load_exp_entries() if it["id"] == exp_id), None)
+        _emit_json(
+            "exp get",
+            True,
+            {
+                "id": exp_id,
+                "date": entry_meta["date"] if entry_meta else "",
+                "type": entry_meta["type"] if entry_meta else "",
+                "title": entry_meta["title"] if entry_meta else "",
+                "location": location or "正文",
+                "sunk_file": sunk_path_str,
+                "tags": entry_meta["tags"] if entry_meta else [],
+                "body": body_text,
+            },
+        )
+        return
+
+    if found_index:
+        print(f"【索引登记】: {index_row}")
+    if exp_id in body_sections:
+        print(body_sections[exp_id])
+    elif location and ("下沉" in location or "sunk" in location.lower()):
+        print(f"\n该条目细节已下沉至项目文档: {location}")
+        if found_body:
+            print(f"\n{body_text}")
+    elif found_index and not found_body:
         print(f"\n未在全局日志正文中检索到 {exp_id} 的详情。可能已归档或下沉。")
 
 
@@ -909,26 +1028,17 @@ def cmd_exp_add(
         print(f"错误: 找不到 {GLOBAL_LOG}", file=sys.stderr)
         sys.exit(1)
 
-    tags = validate_tags(parse_tags(raw_tags))
+    combined_raw_tags = list(raw_tags or []) + extract_hashtags(title)
+    tags = validate_tags(parse_tags(combined_raw_tags))
     tag_str = " ".join(f"#{t}" for t in tags)
-    display_title = sanitize_table_cell(title)
-    if not display_title:
+    raw_clean_title = sanitize_table_cell(title)
+    if not raw_clean_title:
         print("错误: 经验标题不能为空。", file=sys.stderr)
         sys.exit(1)
 
-    if tags:
-        existing_lower = {t.lower() for t in extract_hashtags(display_title)}
-        for t in tags:
-            if t.lower() in existing_lower:
-                display_title = re.sub(
-                    rf"(^|[\s（(\[|，,])#{re.escape(t)}(?=$|[\s|,，。）\]])",
-                    lambda m, lt=t: f"{m.group(1)}#{lt}",
-                    display_title,
-                    flags=re.IGNORECASE,
-                )
-        missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_lower]
-        if missing_tags:
-            display_title = f"{display_title} {' '.join(missing_tags)}"
+    display_title = _strip_hashtags(raw_clean_title) or raw_clean_title
+    if len(display_title) > 48:
+        _warn_stderr(f"[TITLE TIP] 建议标题控制在 36 字以内以保持目录表清爽（当前 {len(display_title)} 字）。")
 
     safe_exp_type = sanitize_table_cell(exp_type) or "踩坑+复用方法"
     safe_agent = sanitize_table_cell(agent) or "Agent"
@@ -1245,8 +1355,15 @@ def cmd_inbox_add(
     return inbox_id
 
 
-def cmd_inbox_list(status_filter: str = "all") -> None:
+def cmd_inbox_list(status_filter: str = "all", json_output: bool = False) -> None:
     if not GLOBAL_INBOX.exists():
+        if json_output:
+            _emit_json(
+                "inbox list",
+                True,
+                {"status_filter": status_filter, "count": 0, "items": [], "exists": False},
+            )
+            return
         print(f"收件箱文件不存在: {GLOBAL_INBOX}")
         return
     content = read_text(GLOBAL_INBOX)
@@ -1259,6 +1376,27 @@ def cmd_inbox_list(status_filter: str = "all") -> None:
         or (status_filter == "promoted" and it["status_kind"] == "promoted")
         or (status_filter in ("dismissed", "closed") and it["status_kind"] == "closed")
     ]
+
+    if json_output:
+        _emit_json(
+            "inbox list",
+            True,
+            {
+                "status_filter": status_filter,
+                "count": len(filtered),
+                "items": [
+                    {
+                        "id": it["id"],
+                        "title": it["header"].lstrip("# ").strip(),
+                        "status_raw": it["status_raw"],
+                        "status_kind": it["status_kind"],
+                        "tags": sorted({t.lower() for t in extract_hashtags(it["block"])}),
+                    }
+                    for it in filtered
+                ],
+            },
+        )
+        return
 
     print(f"=== 记忆收件箱 ({GLOBAL_INBOX}) [筛选: {status_filter}] ===")
     if not filtered:
@@ -1297,7 +1435,7 @@ def _extract_candidate_body(block: str) -> str:
 
 
 def _strip_hashtags(text: str) -> str:
-    cleaned = re.sub(r"(?:^|[\s（(\[|，,])#[^\s#|,，。）\]]+", "", text)
+    cleaned = re.sub(r"(?:^|[\s（(\[|，,：:])#[^\s#|,，。）\]]+", "", text)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -1651,9 +1789,7 @@ def get_max_project_id() -> int:
     return max_id
 
 
-def cmd_project_list() -> None:
-    print(f"{'编号':<6} {'目录名':<45} {'更新时间'}")
-    print("-" * 75)
+def cmd_project_list(json_output: bool = False) -> None:
     projects: list[tuple[int, str, str]] = []
     if WORKSPACE_ROOT.exists():
         for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda x: x.name):
@@ -1664,9 +1800,28 @@ def cmd_project_list() -> None:
                     mtime = datetime.datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
                     projects.append((pid, entry.name, mtime))
 
-    for pid, name, mtime in sorted(projects, key=lambda x: (x[0], x[1])):
+    sorted_projs = sorted(projects, key=lambda x: (x[0], x[1]))
+    max_pid = get_max_project_id()
+    if json_output:
+        _emit_json(
+            "project list",
+            True,
+            {
+                "count": len(sorted_projs),
+                "max_id": f"P{max_pid:03d}",
+                "projects": [
+                    {"id": f"P{pid:03d}", "num": pid, "dir": name, "updated_at": mtime}
+                    for pid, name, mtime in sorted_projs
+                ],
+            },
+        )
+        return
+
+    print(f"{'编号':<6} {'目录名':<45} {'更新时间'}")
+    print("-" * 75)
+    for pid, name, mtime in sorted_projs:
         print(f"P{pid:03d}   {name:<45} {mtime}")
-    print(f"\n当前共 {len(projects)} 个项目，最大编号: P{get_max_project_id():03d}")
+    print(f"\n当前共 {len(sorted_projs)} 个项目，最大编号: P{max_pid:03d}")
 
 
 def cmd_project_new(name: str, owner: str = "Agent") -> None:
@@ -1925,35 +2080,53 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def cmd_project_audit(proj_key: str | None = None, top: int = 10, min_dup_mb: float = 5.0) -> None:
+def cmd_project_audit(
+    proj_key: str | None = None,
+    top: int = 10,
+    min_dup_mb: float = 5.0,
+    json_output: bool = False,
+) -> None:
     """Read-only disk usage, cache, and exact duplicate large-file audit for projects."""
     top = max(1, int(top))
     min_dup_bytes = int(max(0.1, float(min_dup_mb)) * 1024 * 1024)
 
     if not proj_key:
-        print(f"=== Workspace 全量项目磁盘占用总览（只读，Top {top}） ===")
-        if not WORKSPACE_ROOT.exists():
-            print("工作空间目录不存在。")
-            return
         rows: list[tuple[int, int, str]] = []
         total_all = 0
-        for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda p: p.name):
-            if entry.is_dir() and PROJECT_DIR_RE.match(entry.name):
-                sz = 0
-                cnt = 0
-                for dp, _, fns in os.walk(entry):
-                    for fn in fns:
-                        try:
-                            sz += (Path(dp) / fn).stat().st_size
-                            cnt += 1
-                        except OSError:
-                            continue
-                total_all += sz
-                rows.append((sz, cnt, entry.name))
+        if WORKSPACE_ROOT.exists():
+            for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda p: p.name):
+                if entry.is_dir() and PROJECT_DIR_RE.match(entry.name):
+                    sz = 0
+                    cnt = 0
+                    for dp, _, fns in os.walk(entry):
+                        for fn in fns:
+                            try:
+                                sz += (Path(dp) / fn).stat().st_size
+                                cnt += 1
+                            except OSError:
+                                continue
+                    total_all += sz
+                    rows.append((sz, cnt, entry.name))
+        rows.sort(reverse=True, key=lambda x: x[0])
+        if json_output:
+            _emit_json(
+                "project audit",
+                True,
+                {
+                    "mode": "overview",
+                    "project_count": len(rows),
+                    "total_bytes": total_all,
+                    "top_projects": [
+                        {"dir": name, "bytes": sz, "files": cnt} for sz, cnt, name in rows[:top]
+                    ],
+                },
+            )
+            return
+
+        print(f"=== Workspace 全量项目磁盘占用总览（只读，Top {top}） ===")
         if not rows:
             print("当前暂无符合规范的项目目录。")
             return
-        rows.sort(reverse=True, key=lambda x: x[0])
         for idx, (sz, cnt, name) in enumerate(rows[:top], start=1):
             print(f"{idx:>2}. {name:<45} {_fmt_size(sz):>16} ({cnt} files)")
         print(f"\n合计 {len(rows)} 个项目，总占用：{_fmt_size(total_all)}（只读审计，未删除任何文件）")
@@ -1999,6 +2172,58 @@ def cmd_project_audit(proj_key: str | None = None, top: int = 10, min_dup_mb: fl
             if sz >= min_dup_bytes:
                 size_groups.setdefault(sz, []).append(rel_posix)
 
+    dup_groups: list[tuple[int, list[str]]] = []
+    for sz, paths in size_groups.items():
+        if len(paths) < 2:
+            continue
+        by_hash: dict[str, list[str]] = {}
+        for rel_p in paths:
+            try:
+                digest = _sha256_file(p_dir / rel_p)
+            except OSError:
+                continue
+            by_hash.setdefault(digest, []).append(rel_p)
+        for same_paths in by_hash.values():
+            if len(same_paths) >= 2:
+                dup_groups.append((sz, sorted(same_paths)))
+
+    sorted_dups = sorted(dup_groups, key=lambda x: x[0] * (len(x[1]) - 1), reverse=True)
+    reclaimable = sum(sz * (len(paths) - 1) for sz, paths in sorted_dups)
+    sorted_files = sorted(all_files, reverse=True, key=lambda x: x[0])[:top]
+
+    if json_output:
+        _emit_json(
+            "project audit",
+            True,
+            {
+                "mode": "project",
+                "project": p_dir.name,
+                "total_bytes": total_bytes,
+                "file_count": file_count,
+                "subdirectories": [
+                    {"name": key, "bytes": sz, "files": bucket_files[key]}
+                    for key, sz in sorted(bucket_bytes.items(), key=lambda x: x[1], reverse=True)
+                ],
+                "caches": [
+                    {"path": cp, "bytes": sz}
+                    for cp, sz in sorted(cache_bytes.items(), key=lambda x: x[1], reverse=True)
+                ],
+                "cache_total_bytes": sum(cache_bytes.values()),
+                "duplicate_groups": [
+                    {
+                        "file_bytes": sz,
+                        "copies": len(paths),
+                        "reclaimable_bytes": sz * (len(paths) - 1),
+                        "paths": paths,
+                    }
+                    for sz, paths in sorted_dups
+                ],
+                "duplicate_reclaimable_bytes": reclaimable,
+                "top_files": [{"path": rp, "bytes": sz} for sz, rp in sorted_files],
+            },
+        )
+        return
+
     print(f"=== 项目磁盘只读体检: {p_dir.name} ===")
     print(f"总占用: {_fmt_size(total_bytes)}（共 {file_count} 个文件，零删除）")
 
@@ -2015,26 +2240,9 @@ def cmd_project_audit(proj_key: str | None = None, top: int = 10, min_dup_mb: fl
     else:
         print("- 未检出 node_modules / .venv / .remotion / __pycache__ 等缓存目录。")
 
-    dup_groups: list[tuple[int, list[str]]] = []
-    for sz, paths in size_groups.items():
-        if len(paths) < 2:
-            continue
-        by_hash: dict[str, list[str]] = {}
-        for rel_p in paths:
-            try:
-                digest = _sha256_file(p_dir / rel_p)
-            except OSError:
-                continue
-            by_hash.setdefault(digest, []).append(rel_p)
-        for same_paths in by_hash.values():
-            if len(same_paths) >= 2:
-                dup_groups.append((sz, sorted(same_paths)))
-
     print(f"\n【完全重复大文件（>= {min_dup_mb:.1f} MB，SHA-256 精确核验）】:")
-    if dup_groups:
-        reclaimable = 0
-        for sz, paths in sorted(dup_groups, key=lambda x: x[0] * (len(x[1]) - 1), reverse=True):
-            reclaimable += sz * (len(paths) - 1)
+    if sorted_dups:
+        for sz, paths in sorted_dups:
             print(f"- 单文件 {_fmt_size(sz)} x {len(paths)} 份（可省 {_fmt_size(sz * (len(paths) - 1))}）:")
             for rp in paths:
                 print(f"    * {rp}")
@@ -2043,7 +2251,7 @@ def cmd_project_audit(proj_key: str | None = None, top: int = 10, min_dup_mb: fl
         print("- 未发现完全重复的大文件。")
 
     print(f"\n【Top {top} 最大单文件】:")
-    for idx, (sz, rel_p) in enumerate(sorted(all_files, reverse=True, key=lambda x: x[0])[:top], start=1):
+    for idx, (sz, rel_p) in enumerate(sorted_files, start=1):
         print(f"{idx:>2}. {_fmt_size(sz):>14}  {rel_p}")
 
 
@@ -2090,20 +2298,71 @@ def _is_active_status_cell(status_cell: str) -> bool:
     return any(m in lower for m in ACTIVE_STATUS_MARKERS)
 
 
-def cmd_status(guard: bool = False) -> None:
+def _load_board_projects() -> list[dict[str, Any]]:
+    if not GLOBAL_BOARD.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in read_text(GLOBAL_BOARD).splitlines():
+        m = re.match(r"^\|\s*(\d{3,})\s*\|", line)
+        if not m:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 5:
+            continue
+        pid = parts[1]
+        pdir = parts[2]
+        status_cell = parts[3]
+        entry = parts[4]
+        rows.append(
+            {
+                "id": pid,
+                "dir": pdir,
+                "status": status_cell,
+                "entry": entry,
+                "active": _is_active_status_cell(status_cell),
+                "raw": line,
+            }
+        )
+    return rows
+
+
+def cmd_status(guard: bool = False, json_output: bool = False) -> None:
+    board_rows = _load_board_projects()
+    active_rows = [r for r in board_rows if r["active"]]
+    is_repo, dirty_lines, err = get_dirty_files()
+
+    if json_output:
+        ok_status = is_repo and (not guard or not dirty_lines)
+        _emit_json(
+            "status",
+            ok_status,
+            {
+                "active_projects": [
+                    {"id": r["id"], "dir": r["dir"], "status": r["status"], "entry": r["entry"]}
+                    for r in active_rows
+                ],
+                "git": {
+                    "is_repo": is_repo,
+                    "clean": is_repo and not dirty_lines,
+                    "dirty_count": len(dirty_lines),
+                    "dirty_files": dirty_lines,
+                    "error": err,
+                },
+            },
+        )
+        if not is_repo and guard:
+            sys.exit(2)
+        if dirty_lines and guard:
+            sys.exit(1)
+        return
+
     print(f"=== Workspace 当前全局状态概览 ({WORKSPACE_ROOT}) ===")
     if GLOBAL_BOARD.exists():
-        content = read_text(GLOBAL_BOARD)
         print("\n【进行中 / 重点项目】:")
-        for line in content.splitlines():
-            if re.match(r"^\|\s*\d{3,}\s*\|", line):
-                parts = [p.strip() for p in line.split("|")]
-                status_cell = parts[3] if len(parts) >= 5 else line
-                if _is_active_status_cell(status_cell):
-                    print(line)
+        for row in active_rows:
+            print(row["raw"])
 
     print("\n【Git 变更状态】:")
-    is_repo, dirty_lines, err = get_dirty_files()
     if not is_repo:
         print(f"未检测到 Git 仓库：{err}")
         if guard:
@@ -2174,24 +2433,33 @@ def cmd_commit(msg: str) -> None:
         print(commit_res.stdout.strip())
 
 
-def cmd_doctor(strict: bool = False) -> None:
+def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
     """Run read-only workspace health checks across config, EXP log, inbox, projects, and Git."""
-    print(f"=== Workspace 健康体检 ({WORKSPACE_ROOT}) ===")
     errors = 0
     warnings = 0
+    checks: list[dict[str, str]] = []
 
     def ok(msg: str) -> None:
-        print(f"[OK]    {msg}")
+        checks.append({"level": "ok", "message": msg})
+        if not json_output:
+            print(f"[OK]    {msg}")
 
     def warn(msg: str) -> None:
         nonlocal warnings
         warnings += 1
-        print(f"[WARN]  {msg}")
+        checks.append({"level": "warn", "message": msg})
+        if not json_output:
+            print(f"[WARN]  {msg}")
 
     def err(msg: str) -> None:
         nonlocal errors
         errors += 1
-        print(f"[ERROR] {msg}")
+        checks.append({"level": "error", "message": msg})
+        if not json_output:
+            print(f"[ERROR] {msg}")
+
+    if not json_output:
+        print(f"=== Workspace 健康体检 ({WORKSPACE_ROOT}) ===")
 
     # 1. Config check
     cfg_path = WORKSPACE_ROOT / CONFIG_FILENAME
@@ -2376,6 +2644,22 @@ def cmd_doctor(strict: bool = False) -> None:
     else:
         warn(f".gitignore 未包含 {LOCK_FILENAME}。")
 
+    if json_output:
+        passed = errors == 0 and (not strict or warnings == 0)
+        _emit_json(
+            "doctor",
+            passed,
+            {
+                "errors": errors,
+                "warnings": warnings,
+                "strict": strict,
+                "checks": checks,
+            },
+        )
+        if not passed:
+            sys.exit(1)
+        return
+
     print(f"\n体检完成: {errors} error(s), {warnings} warning(s).")
     if errors > 0 or (strict and warnings > 0):
         sys.exit(1)
@@ -2550,6 +2834,459 @@ def cmd_setup(
             print("[INFO] antigravity 请执行 `npx skills add MAHONGHAO1/agent-shared-workspace` 或将上述 MCP JSON 加入配置（未覆盖已有文件）。")
 
 
+TOPIC_GROUPS: list[tuple[str, str, set[str]]] = [
+    (
+        "短视频与音视频渲染",
+        "Short-Video & Media Rendering",
+        {
+            "short-video",
+            "remotion",
+            "threejs",
+            "webgl",
+            "svg",
+            "tts",
+            "audio-mix",
+            "rendering",
+            "glow",
+            "script",
+            "storytelling",
+            "vibe-coding",
+            "xiaohongshu",
+            "douyin",
+            "growth",
+        },
+    ),
+    (
+        "多 Agent 协同与桌面环境",
+        "Multi-Agent & Desktop Environment",
+        {
+            "windows",
+            "antigravity",
+            "codex",
+            "claude",
+            "dsh",
+            "agent",
+            "memory",
+            "workspace",
+            "inbox",
+            "powershell",
+            "schtasks",
+            "daemon",
+            "browser",
+            "electron",
+            "uri-protocol",
+            "theme-patch",
+            "qclaw",
+            "relay",
+            "sandbox",
+            "privacy",
+        },
+    ),
+    (
+        "构建、容器与工程研发",
+        "Build, Containers & Engineering",
+        {
+            "docker",
+            "build",
+            "ci",
+            "macos",
+            "python",
+            "packaging",
+            "subprocess",
+            "concurrency",
+            "toctou",
+            "shell",
+            "zsh",
+            "expect",
+            "network",
+            "env",
+            "tools",
+            "api",
+            "security",
+            "config",
+            "google-ultra",
+            "editor-sdk",
+        },
+    ),
+    (
+        "文档排版、数据与交付",
+        "Docs, Data & Delivery",
+        {"docx", "ooxml", "ppt", "image", "image-edit", "data", "delivery", "qc", "workflow"},
+    ),
+]
+
+
+def _classify_exp_topic(tags: list[str], lang: str) -> str:
+    tag_set = {t.lower() for t in tags if t.lower() != "legacy"}
+    best_idx = -1
+    best_score = 0
+    for idx, (_zh, _en, keywords) in enumerate(TOPIC_GROUPS):
+        score = sum(1 for t in tag_set if t in keywords)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    if best_idx >= 0:
+        return TOPIC_GROUPS[best_idx][1] if lang == "en" else TOPIC_GROUPS[best_idx][0]
+    return "General & Other" if lang == "en" else "其他通用经验"
+
+
+def _gather_workspace_overview_counts() -> dict[str, Any]:
+    proj_dirs = []
+    if WORKSPACE_ROOT.exists():
+        proj_dirs = [d for d in WORKSPACE_ROOT.iterdir() if d.is_dir() and PROJECT_DIR_RE.match(d.name)]
+    board_rows = _load_board_projects()
+    active_rows = [r for r in board_rows if r["active"]]
+    exp_entries = _load_exp_entries()
+    pending_inbox = 0
+    if GLOBAL_INBOX.is_file():
+        pending_inbox = sum(1 for it in _parse_inbox_sections(read_text(GLOBAL_INBOX)) if it["status_kind"] == "pending")
+    is_repo, dirty_lines, _ = get_dirty_files()
+    return {
+        "project_count": len(proj_dirs),
+        "active_projects": active_rows,
+        "exp_entries": exp_entries,
+        "pending_inbox_count": pending_inbox,
+        "git_is_repo": is_repo,
+        "git_dirty_count": len(dirty_lines),
+    }
+
+
+def cmd_digest(write: bool = False, days: int = 7, json_output: bool = False) -> None:
+    """Human View: render or write a clean, topic-grouped readable workspace overview."""
+    days = max(1, int(days))
+    stats = _gather_workspace_overview_counts()
+    today_date = datetime.date.today()
+    today_str = today_date.strftime("%Y-%m-%d")
+    cutoff_str = (today_date - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    is_en = WORKSPACE_LANG == "en"
+
+    active_rows: list[dict[str, Any]] = stats["active_projects"]
+    exp_entries: list[dict[str, Any]] = stats["exp_entries"]
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in exp_entries:
+        topic = _classify_exp_topic(item["tags"], WORKSPACE_LANG)
+        grouped.setdefault(topic, []).append(item)
+
+    recent_exps = [it for it in exp_entries if it["date"] and it["date"] >= cutoff_str]
+    git_summary = (
+        ("clean" if stats["git_dirty_count"] == 0 else f"{stats['git_dirty_count']} uncommitted")
+        if is_en
+        else ("干净无未提交改动" if stats["git_dirty_count"] == 0 else f"{stats['git_dirty_count']} 项未提交改动")
+    )
+    if not stats["git_is_repo"]:
+        git_summary = "not a Git repo" if is_en else "非 Git 仓库"
+
+    lines: list[str] = []
+    if is_en:
+        lines.extend(
+            [
+                "# Workspace Readable Overview",
+                "",
+                f"> Auto-generated read-only human digest (Updated: {today_str}). Source of truth remains `{WORKSPACE_FILES['board']}` and `{WORKSPACE_FILES['log']}`.",
+                "",
+                "## 1. At a Glance",
+                "",
+                f"- **Projects**: {stats['project_count']} total ({len(active_rows)} active)",
+                f"- **Verified Experiences (EXP)**: {len(exp_entries)}",
+                f"- **Pending Inbox**: {stats['pending_inbox_count']}",
+                f"- **Git Tree**: {git_summary}",
+                "",
+                "## 2. Active Projects",
+                "",
+            ]
+        )
+        if active_rows:
+            lines.extend(["| ID | Project | Current Status | Entry |", "| --- | --- | --- | --- |"])
+            for r in active_rows:
+                lines.append(f"| {r['id']} | `{r['dir']}` | {r['status']} | {r['entry']} |")
+        else:
+            lines.append("- No active projects right now.")
+        lines.extend(["", "## 3. Pitfall & Experience Map (By Domain)", ""])
+    else:
+        lines.extend(
+            [
+                "# 工作空间可读总览",
+                "",
+                f"> 说明：本文件为只读人类导览视图（更新日期：{today_str}），由 `agent-workspace digest --write` 从 `{WORKSPACE_FILES['board']}` 与 `{WORKSPACE_FILES['log']}` 自动聚合生成；日常修改仍以源文档为准。",
+                "",
+                "## 一、全局一目了然",
+                "",
+                f"- **项目总数**：{stats['project_count']} 个（当前活跃 {len(active_rows)} 个）",
+                f"- **正式经验库（EXP）**：{len(exp_entries)} 条",
+                f"- **记忆收件箱待巡检**：{stats['pending_inbox_count']} 条",
+                f"- **Git 工作树状态**：{git_summary}",
+                "",
+                "## 二、当前活跃项目",
+                "",
+            ]
+        )
+        if active_rows:
+            lines.extend(["| 编号 | 项目目录 | 当前状态 | 接续入口 |", "| --- | --- | --- | --- |"])
+            for r in active_rows:
+                lines.append(f"| {r['id']} | `{r['dir']}` | {r['status']} | {r['entry']} |")
+        else:
+            lines.append("- 当前暂无标注进行中的项目。")
+        lines.extend(["", "## 三、按领域浏览避坑地图", ""])
+
+    topic_order = [g[1] if is_en else g[0] for g in TOPIC_GROUPS] + [
+        "General & Other" if is_en else "其他通用经验"
+    ]
+    for topic in topic_order:
+        items_in_group = grouped.get(topic, [])
+        if not items_in_group:
+            continue
+        lines.append(f"### {topic}（{len(items_in_group)} 条）" if not is_en else f"### {topic} ({len(items_in_group)})")
+        lines.append("")
+        for it in items_in_group:
+            loc_badge = "下沉项目" if ("下沉" in it["location"] or "sunk" in it["location"].lower()) else "正文"
+            if is_en:
+                loc_badge = "sunk" if loc_badge == "下沉项目" else "log"
+            tags_preview = ", ".join(it["tags"][:4])
+            meta_suffix = f"（{it['date']} · {loc_badge}" + (f" · {tags_preview}" if tags_preview else "") + "）"
+            lines.append(f"- **{it['id']}**｜{it['title']}{meta_suffix}")
+        lines.append("")
+
+    if is_en:
+        lines.extend([f"## 4. Recent Highlights (Last {days} Days)", ""])
+    else:
+        lines.extend([f"## 四、近期动态（最近 {days} 天）", ""])
+    if recent_exps:
+        for it in recent_exps[:12]:
+            lines.append(f"- `{it['date']}` **{it['id']}**：{it['title']}")
+    else:
+        lines.append("- No new EXP entries in this window." if is_en else "- 该时间窗口内暂无新增 EXP 条目。")
+    lines.append("")
+
+    digest_md = "\n".join(lines)
+    if write:
+        with WorkspaceLock():
+            GLOBAL_DIGEST.parent.mkdir(parents=True, exist_ok=True)
+            write_text(GLOBAL_DIGEST, digest_md)
+
+    if json_output:
+        _emit_json(
+            "digest",
+            True,
+            {
+                "written": write,
+                "output_path": str(GLOBAL_DIGEST),
+                "days": days,
+                "summary": {
+                    "project_count": stats["project_count"],
+                    "active_project_count": len(active_rows),
+                    "exp_count": len(exp_entries),
+                    "pending_inbox_count": stats["pending_inbox_count"],
+                    "git_dirty_count": stats["git_dirty_count"],
+                },
+                "active_projects": [
+                    {"id": r["id"], "dir": r["dir"], "status": r["status"], "entry": r["entry"]}
+                    for r in active_rows
+                ],
+                "topics": [
+                    {
+                        "name": topic,
+                        "count": len(grouped[topic]),
+                        "entries": [
+                            {"id": it["id"], "date": it["date"], "title": it["title"], "tags": it["tags"]}
+                            for it in grouped[topic]
+                        ],
+                    }
+                    for topic in topic_order
+                    if grouped.get(topic)
+                ],
+                "recent_exps": [
+                    {"id": it["id"], "date": it["date"], "title": it["title"]} for it in recent_exps[:12]
+                ],
+                "markdown": digest_md,
+            },
+        )
+        return
+
+    if write:
+        print(f"已生成人类可读总览: {GLOBAL_DIGEST}")
+        print(f"包含 {len(active_rows)} 个活跃项目、{len(exp_entries)} 条经验（按领域分组）与最近 {days} 天动态。")
+    else:
+        print(digest_md.rstrip())
+
+
+def _extract_safe_preferences() -> list[str]:
+    """Read concise work preferences, strictly skipping private personal profile docs."""
+    if not GLOBAL_PREFERENCES.is_file():
+        return []
+    if GLOBAL_PREFERENCES.name in PRIVACY_EXCLUDED_FILENAMES:
+        return []
+    lines_out: list[str] = []
+    for raw_ln in read_text(GLOBAL_PREFERENCES).splitlines():
+        s = raw_ln.strip()
+        if re.match(r"^##\s+.*(?:已压缩历史|Compressed History)", s, re.IGNORECASE):
+            break
+        if s.startswith("## ") or s.startswith("- "):
+            lines_out.append(s)
+    return lines_out
+
+
+def _extract_project_brief_context(p_dir: Path) -> dict[str, str]:
+    spec_lines: list[str] = []
+    for spec_rel in ("00_项目说明/项目说明.md", "README.md"):
+        sp = p_dir / spec_rel
+        if sp.is_file() and sp.name not in PRIVACY_EXCLUDED_FILENAMES:
+            for ln in read_text(sp).splitlines():
+                if ln.strip():
+                    spec_lines.append(ln.strip())
+                if len(spec_lines) >= 10:
+                    break
+            break
+
+    handoff_latest = ""
+    hp = p_dir / WORKSPACE_PROJECT["handoff_relpath"]
+    if hp.is_file() and hp.name not in PRIVACY_EXCLUDED_FILENAMES:
+        h_text = read_text(hp).strip()
+        blocks = [b.strip() for b in re.split(r"(?=^##\s+)", h_text, flags=re.MULTILINE) if b.strip().startswith("## ")]
+        handoff_latest = blocks[-1] if blocks else "\n".join(h_text.splitlines()[-15:])
+
+    return {
+        "dir": p_dir.name,
+        "spec_excerpt": "\n".join(spec_lines),
+        "latest_handoff": handoff_latest,
+    }
+
+
+def _rank_relevant_exps(exp_entries: list[dict[str, Any]], context_text: str, limit: int = 8) -> list[dict[str, Any]]:
+    if not exp_entries:
+        return []
+    if not context_text.strip():
+        return exp_entries[:limit]
+    ascii_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_-]{2,}", context_text)}
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", context_text)
+    cjk_grams: set[str] = set()
+    for run in cjk_runs:
+        for i in range(len(run) - 1):
+            cjk_grams.add(run[i : i + 2])
+    query_tokens = ascii_toks | cjk_grams
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, it in enumerate(exp_entries):
+        hay = f"{it['title']} {' '.join(it['tags'])} {it['body'][:500]}".lower()
+        score = sum(1 for tok in query_tokens if tok in hay)
+        scored.append((score, -idx, it))
+    scored.sort(reverse=True, key=lambda x: (x[0], x[1]))
+    return [item for _sc, _nidx, item in scored[:limit]]
+
+
+def _render_brief_markdown(
+    stats: dict[str, Any],
+    proj_ctx: dict[str, str] | None,
+    pref_lines: list[str],
+    rel_exps: list[dict[str, Any]],
+) -> str:
+    sections: list[str] = [
+        f"# Agent Workspace Cold-Start Brief (`{WORKSPACE_ROOT}`)",
+        "",
+        "## Summary",
+        f"- lang={WORKSPACE_LANG} | tag_policy={WORKSPACE_TAG_POLICY} | projects={stats['project_count']} (active={len(stats['active_projects'])}) | exp={len(stats['exp_entries'])} | pending_inbox={stats['pending_inbox_count']} | git_dirty={stats['git_dirty_count']}",
+    ]
+    if proj_ctx:
+        sections.extend(["", f"## Target Project: {proj_ctx['dir']}"])
+        if proj_ctx["spec_excerpt"]:
+            sections.extend(["### Spec", proj_ctx["spec_excerpt"]])
+        if proj_ctx["latest_handoff"]:
+            sections.extend(["### Latest Handoff", proj_ctx["latest_handoff"]])
+
+    sections.extend(["", "## Active Projects"])
+    if stats["active_projects"]:
+        for r in stats["active_projects"]:
+            sections.append(f"- `{r['id']}` {r['dir']}: {r['status']}")
+    else:
+        sections.append("- (none)")
+
+    if rel_exps:
+        sections.extend(["", "## Relevant EXP Index"])
+        for it in rel_exps:
+            tag_part = " ".join(f"#{t}" for t in it["tags"])
+            sections.append(f"- {it['id']}｜{it['title']}" + (f" [{tag_part}]" if tag_part else ""))
+
+    if pref_lines:
+        sections.extend(["", "## Core Work Preferences (Privacy-Safe)"])
+        sections.extend(pref_lines)
+
+    return "\n".join(sections).strip() + "\n"
+
+
+def cmd_brief(proj_key: str | None = None, budget: int = 3000, json_output: bool = False) -> None:
+    """Agent View: single-hop privacy-safe cold-start context packet with budget trimming."""
+    budget = max(400, int(budget))
+    proj_ctx: dict[str, str] | None = None
+    if proj_key:
+        p_dir = find_project_dir(proj_key)
+        if not p_dir:
+            print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
+            sys.exit(1)
+        proj_ctx = _extract_project_brief_context(p_dir)
+
+    stats = _gather_workspace_overview_counts()
+    raw_prefs = _extract_safe_preferences()
+    context_seed = (proj_ctx["dir"] + "\n" + proj_ctx["spec_excerpt"] + "\n" + proj_ctx["latest_handoff"]) if proj_ctx else ""
+    all_exps = _rank_relevant_exps(stats["exp_entries"], context_seed, limit=8)
+
+    prefs_used = list(raw_prefs)
+    exps_used = list(all_exps)
+    proj_used = dict(proj_ctx) if proj_ctx else None
+
+    rendered = _render_brief_markdown(stats, proj_used, prefs_used, exps_used)
+    if len(rendered) > budget:
+        prefs_used = prefs_used[:8]
+        rendered = _render_brief_markdown(stats, proj_used, prefs_used, exps_used)
+    if len(rendered) > budget:
+        prefs_used = []
+        rendered = _render_brief_markdown(stats, proj_used, prefs_used, exps_used)
+    for cap in (4, 2, 0):
+        if len(rendered) <= budget:
+            break
+        exps_used = all_exps[:cap]
+        rendered = _render_brief_markdown(stats, proj_used, prefs_used, exps_used)
+    if len(rendered) > budget and proj_used and proj_used.get("spec_excerpt"):
+        proj_used["spec_excerpt"] = "\n".join(proj_used["spec_excerpt"].splitlines()[:5])
+        rendered = _render_brief_markdown(stats, proj_used, prefs_used, exps_used)
+    if len(rendered) > budget:
+        marker = "\n...(truncated to budget)\n"
+        rendered = rendered[: max(100, budget - len(marker))].rstrip() + marker
+
+    if json_output:
+        _emit_json(
+            "brief",
+            True,
+            {
+                "budget": budget,
+                "char_count": len(rendered),
+                "privacy_excluded_files": sorted(PRIVACY_EXCLUDED_FILENAMES),
+                "summary": {
+                    "lang": WORKSPACE_LANG,
+                    "tag_policy": WORKSPACE_TAG_POLICY,
+                    "project_count": stats["project_count"],
+                    "active_project_count": len(stats["active_projects"]),
+                    "exp_count": len(stats["exp_entries"]),
+                    "pending_inbox_count": stats["pending_inbox_count"],
+                    "git_dirty_count": stats["git_dirty_count"],
+                },
+                "target_project": proj_used,
+                "active_projects": [
+                    {"id": r["id"], "dir": r["dir"], "status": r["status"]} for r in stats["active_projects"]
+                ],
+                "relevant_exps": [
+                    {"id": it["id"], "title": it["title"], "tags": it["tags"], "location": it["location"]}
+                    for it in exps_used
+                ],
+                "preferences_included": bool(prefs_used),
+                "preferences": prefs_used,
+                "markdown": rendered,
+            },
+        )
+        return
+
+    print(rendered.rstrip())
+
+
 # -------------------------------------------------------------
 # Main CLI Router
 # -------------------------------------------------------------
@@ -2581,10 +3318,12 @@ def main() -> None:
     exp_search_p.add_argument("query", nargs="?", default="", help="关键词（可选，与 --tag 组合或单独使用）")
     exp_search_p.add_argument("--tag", action="append", default=None, help="按标签筛选（支持逗号分隔或多次传参）")
     exp_search_p.add_argument("--list-tags", action="store_true", help="列出所有已登记标签及频次")
+    exp_search_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     # exp get
     exp_get_p = exp_sub.add_parser("get", help="查看指定 EXP 条目详情")
     exp_get_p.add_argument("exp_id", help="经验编号，如 EXP-146")
+    exp_get_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     # exp add
     exp_add_p = exp_sub.add_parser("add", help="沉淀新增经验条目")
@@ -2626,6 +3365,7 @@ def main() -> None:
         default="all",
         help="按状态筛选（pending/promoted/dismissed/closed/all，默认 all）",
     )
+    inbox_list_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     inbox_promote_p = inbox_sub.add_parser("promote", help="将收件箱条目原子提升为正式 EXP-XXX（支持多条合并或并入已有 EXP）")
     inbox_promote_p.add_argument("inbox_ids", nargs="+", help="收件箱编号，如 INBOX-001 或 INBOX-007 INBOX-008")
@@ -2646,7 +3386,8 @@ def main() -> None:
     # --- project ---
     proj_parser = subparsers.add_parser("project", help="项目管理与 SOP 建项")
     proj_sub = proj_parser.add_subparsers(dest="proj_command")
-    proj_sub.add_parser("list", help="列出所有项目")
+    proj_list_p = proj_sub.add_parser("list", help="列出所有项目")
+    proj_list_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     proj_new_p = proj_sub.add_parser("new", help="按 SOP 规范创建新项目")
     proj_new_p.add_argument("name", help="项目简短名称")
@@ -2661,6 +3402,7 @@ def main() -> None:
     proj_audit_p.add_argument("project", nargs="?", default=None, help="项目编号或名称（省略则总览全工作空间项目体积）")
     proj_audit_p.add_argument("--top", type=int, default=10, help="显示前 N 个最大项目或单文件（默认 10）")
     proj_audit_p.add_argument("--min-dup-mb", type=float, default=5.0, help="重复大文件核验下限 MB（默认 5.0）")
+    proj_audit_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     # --- handoff ---
     handoff_parser = subparsers.add_parser("handoff", help="多 Agent 交接记录管理")
@@ -2685,12 +3427,24 @@ def main() -> None:
     setup_p.add_argument("--write", action="store_true", help="显式写入配置文件（带 .bak 备份与幂等标记块）")
     setup_p.add_argument("--home-dir", default=None, help="覆盖基准用户目录（默认 Path.home()）")
 
-    # --- status, guard, doctor & commit ---
+    # --- brief, digest, status, guard, doctor & commit ---
+    brief_p = subparsers.add_parser("brief", help="生成面向 Agent 的脱敏冷启动上下文包（严格排除个人隐私档案）")
+    brief_p.add_argument("--project", default=None, help="目标项目编号或名称")
+    brief_p.add_argument("--budget", type=int, default=3000, help="最大输出字符预算（默认 3000）")
+    brief_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
+
+    digest_p = subparsers.add_parser("digest", help="生成面向人类的工作空间可读总览（支持按领域逛避坑地图）")
+    digest_p.add_argument("--write", action="store_true", help="写入工作空间可读总览文件（默认仅终端预览）")
+    digest_p.add_argument("--days", type=int, default=7, help="近期动态时间窗口天数（默认 7）")
+    digest_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
+
     status_p = subparsers.add_parser("status", help="查看活跃项目与工作区状态")
     status_p.add_argument("--guard", action="store_true", help="若有未提交改动则打印警告并返回退出码 1")
+    status_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
     subparsers.add_parser("guard", help="巡检工作树是否干净（有未提交改动则返回退出码 1）")
     doctor_p = subparsers.add_parser("doctor", help="只读全面体检：配置、EXP 一致性、收件箱积压、项目编号与 Git 守卫")
     doctor_p.add_argument("--strict", action="store_true", help="若存在任何 warning 也返回退出码 1")
+    doctor_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
     commit_p = subparsers.add_parser("commit", help="提交工作区全局文档与项目变更到本地 Git")
     commit_p.add_argument("-m", "--message", required=True, help="提交日志")
 
@@ -2701,9 +3455,14 @@ def main() -> None:
             cmd_init(lang=args.lang, no_git=args.no_git)
         elif args.command == "exp":
             if args.exp_command == "search":
-                cmd_exp_search(args.query, raw_tags=args.tag, list_tags=args.list_tags)
+                cmd_exp_search(
+                    args.query,
+                    raw_tags=args.tag,
+                    list_tags=args.list_tags,
+                    json_output=args.json_output,
+                )
             elif args.exp_command == "get":
-                cmd_exp_get(args.exp_id)
+                cmd_exp_get(args.exp_id, json_output=args.json_output)
             elif args.exp_command == "add":
                 cmd_exp_add(
                     title=args.title,
@@ -2734,7 +3493,7 @@ def main() -> None:
                     content_note=args.content,
                 )
             elif args.inbox_command == "list":
-                cmd_inbox_list(status_filter=args.status)
+                cmd_inbox_list(status_filter=args.status, json_output=args.json_output)
             elif args.inbox_command == "promote":
                 cmd_inbox_promote(
                     inbox_ids=args.inbox_ids,
@@ -2753,15 +3512,24 @@ def main() -> None:
                 inbox_parser.print_help()
         elif args.command == "project":
             if args.proj_command == "list":
-                cmd_project_list()
+                cmd_project_list(json_output=args.json_output)
             elif args.proj_command == "new":
                 cmd_project_new(args.name, args.owner)
             elif args.proj_command == "update":
                 cmd_project_update(args.project, args.status, args.entry)
             elif args.proj_command == "audit":
-                cmd_project_audit(proj_key=args.project, top=args.top, min_dup_mb=args.min_dup_mb)
+                cmd_project_audit(
+                    proj_key=args.project,
+                    top=args.top,
+                    min_dup_mb=args.min_dup_mb,
+                    json_output=args.json_output,
+                )
             else:
                 proj_parser.print_help()
+        elif args.command == "brief":
+            cmd_brief(proj_key=args.project, budget=args.budget, json_output=args.json_output)
+        elif args.command == "digest":
+            cmd_digest(write=args.write, days=args.days, json_output=args.json_output)
         elif args.command == "setup":
             cmd_setup(
                 client=args.client,
@@ -2781,11 +3549,11 @@ def main() -> None:
                 todo=args.todo,
             )
         elif args.command == "status":
-            cmd_status(guard=args.guard)
+            cmd_status(guard=args.guard, json_output=args.json_output)
         elif args.command == "guard":
             cmd_guard()
         elif args.command == "doctor":
-            cmd_doctor(strict=args.strict)
+            cmd_doctor(strict=args.strict, json_output=args.json_output)
         elif args.command == "commit":
             cmd_commit(args.message)
         else:
