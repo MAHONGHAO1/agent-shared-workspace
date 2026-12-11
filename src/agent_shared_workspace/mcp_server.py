@@ -116,6 +116,20 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "exp_recommend",
+        "description": "Recommend top relevant EXP entries using zero-cache in-memory BM25 + bilingual synonyms for a project and/or query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Optional project ID (e.g. 131) or name substring."},
+                "query": {"type": "string", "default": "", "description": "Optional symptom or task description."},
+                "top": {"type": "integer", "default": 5, "description": "Number of top recommendations to return."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
         "name": "exp_add",
         "description": "Record a new verified experience/pitfall with automatic sequential ID and cross-process locking.",
         "inputSchema": {
@@ -316,6 +330,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Target client to preview snippets for.",
                 },
                 "lang": {"type": "string", "enum": ["zh", "en"], "description": "Snippet language override."},
+                "include_hooks": {"type": "boolean", "default": False, "description": "Include Claude Code SessionStart/Stop hook preview."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -472,6 +487,25 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         cmd.extend(["--", exp_id])
         return cmd
 
+    if tool_name == "exp_recommend":
+        proj = _opt_str(args, "project", "").strip()
+        query = _opt_str(args, "query", "").strip()
+        if not proj and not query:
+            raise ArgumentValidationError("Must provide at least one of 'project' or 'query'")
+        cmd = ["exp", "recommend"]
+        if proj:
+            cmd.append(f"--project={proj}")
+        if query:
+            cmd.append(f"--query={query}")
+        top_val = args.get("top")
+        if top_val is not None:
+            if isinstance(top_val, bool) or not isinstance(top_val, int):
+                raise ArgumentValidationError("Argument 'top' must be an integer")
+            cmd.append(f"--top={top_val}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
+
     if tool_name == "exp_add":
         title = _req_str(args, "title")
         exp_type = _opt_str(args, "exp_type", "").strip() or "踩坑+复用方法"
@@ -609,6 +643,8 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
             if lang not in ("zh", "en"):
                 raise ArgumentValidationError(f"Invalid 'lang': {lang!r} (expected 'zh' or 'en')")
             cmd.append(f"--lang={lang}")
+        if _opt_bool(args, "include_hooks", False):
+            cmd.append("--hooks")
         return cmd
 
     if tool_name == "handoff_record":

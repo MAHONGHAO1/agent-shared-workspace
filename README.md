@@ -10,7 +10,7 @@
 
 **给多 Agent 用的一套共享记忆：纯文本 SSOT + 零依赖并发安全 CLI + Git 版本化。**
 
-> **Status: Beta (`v0.2.1`).** 零第三方依赖的本地多 Agent 共享记忆工具，已完成 Windows / Linux 双平台文件锁、原子落盘与 UTF-8 MCP stdio 硬化；面向单机多 Agent 协作，非多租户云数据库——用之前先看「什么时候不该用」。
+> **Status: Beta (`v0.4.0`).** 零第三方依赖的本地多 Agent 共享记忆工具，已完成 Windows / Linux 双平台文件锁、原子落盘、同源双视（`brief` / `digest`）、内存 BM25 中英同义词检索与 `exp recommend`、Git `pre-commit` 红线守卫、Claude Code SessionStart/Stop Hooks 向导与 UTF-8 MCP（Tools / Resources / Prompts）；面向单机多 Agent 协作，非多租户云数据库——用之前先看「什么时候不该用」。
 
 ---
 
@@ -188,9 +188,12 @@ your-workspace/
 | `brief [--project 编号] [--budget 3000] [--json]` | **Agent 视图**：一跳拉取脱敏冷启动上下文包（偏好精华 + 活跃项目 + 目标交接 + 关联 EXP，严禁读取个人隐私档案） |
 | `digest [--write] [--days 7] [--json]` | **人类视图**：生成按领域分组的清爽可读总览（`00_全局工作台/工作空间可读总览.md`），不拖 `#tag` 尾巴 |
 | `status [--guard] [--json]` | 查看进行中项目与 Git 状态；加 `--guard` 在有未提交改动时返回退出码 1 |
-| `guard` | 轻量未提交巡检：干净返回 0，有未提交改动打印提醒并返回 1 |
+| `guard [--warn-only]` | 轻量未提交巡检：干净返回 0，有未提交改动打印提醒并返回 1（`--warn-only` 返回 0） |
+| `hook install\|uninstall\|status [--force]` | 管理工作区本机 `.git/hooks/pre-commit` 软拦截守卫（仅拦截 EXP 损坏 / 标签违规 / 明文密钥） |
+| `check-staged [--json]` | 无锁只读检查暂存区红线（供 `pre-commit` hook 调用，永不触发 `.workspace.lock` 死锁） |
 | `doctor [--strict] [--json]` | 只读全面体检：配置文件、核心文档、`EXP` 计数与正文一致性、标签规范、日志体积、收件箱积压、索引同步、异常编码子目录与 `.workspace.lock` 忽略保护 |
-| `exp search [关键词] [--tag 标签] [--list-tags] [--json]` | 按关键词、标签或组合检索经验，或列出全部标签统计 |
+| `exp search [关键词] [--tag 标签] [--list-tags] [--json]` | 零缓存内存 BM25 + 中英双语分词 + 双向同义词检索（如搜 `"黑屏"` 召回 `webgl`），或列出全部标签统计 |
+| `exp recommend [--project 编号] [--query "..."] [--top 5] [--json]` | 基于目标项目上下文（Spec + 最新交接）或自然语言描述，用 BM25 + 同义词精准推荐最相关历史 EXP |
 | `exp get EXP-001 [--json]` | 查看指定经验的索引与正文详情（已下沉条目会提示目标路径） |
 | `exp add --title ... [--tag a,b] [--sink P001]` | 沉淀新经验（标题保持纯人话不拖 `#tag`，标签收口在正文 `- 标签：`），自动分配连续编号与索引 |
 | `exp update EXP-001 --note ...` | 为已有经验追加新证据（同一问题不重复开条） |
@@ -204,7 +207,7 @@ your-workspace/
 | `project update <编号> --status ...` | 同步更新项目说明与全局登记表状态 |
 | `project audit [编号] [--top 10] [--min-dup-mb 5] [--json]` | 只读磁盘体检：排查全工作空间或单项目的可重建缓存（`node_modules`/`.venv`/`.remotion`）与 SHA-256 重复大文件 |
 | `handoff <编号> --agent ... --status ... --done ...` | 写入结构化交接，并原子同步项目文档与登记表 |
-| `setup [--client all\|claude\|codex\|cursor\|antigravity\|dsh] [--write]` | 外部上手向导：默认只读预览各端 MCP JSON 与薄入口配置，显式加 `--write` 带 `.bak` 备份幂等写入 |
+| `setup [--client all\|claude\|codex\|cursor\|antigravity\|dsh] [--hooks] [--write]` | 外部上手向导：默认只读预览各端 MCP JSON、薄入口配置及 Claude Code `SessionStart`/`Stop` hooks；加 `--write` 带 `.bak` 备份幂等写入 |
 | `commit -m <说明>` | 暂存并提交工作空间改动（自动排除临时锁文件 `.workspace.lock`） |
 
 ## 核心可靠性机制
@@ -248,7 +251,7 @@ python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-仓库内置 **43 项 Python unittest 端到端测试 + 4 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
+仓库内置 **47 项 Python unittest 端到端测试 + 4 项 Node DSh 插件校验**（全部在临时目录运行，不碰真实工作区），在 GitHub Actions 上覆盖 **Ubuntu + Windows** 双平台矩阵：
 - `init` 中英文骨架初始化与幂等性
 - `exp add / update / search / --tag / --list-tags`（含纯人话标题分离、小写归一与 `tag_policy=ascii-lower` 严格门禁）
 - `brief / digest / --json` 同源双视与隐私脱敏边界验证

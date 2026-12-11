@@ -1079,6 +1079,219 @@ class WorkspaceCliTest(unittest.TestCase):
             self.assertEqual(parsed["schema_version"], 1)
             self.assertIn("workspace_root", parsed)
 
+    def test_project_new_auto_syncs_project_index(self) -> None:
+        import json
+
+        (self.root / "workspace.config.json").write_text(
+            json.dumps(
+                {
+                    "lang": "zh",
+                    "files": {
+                        "agents": "AGENTS.md",
+                        "board": "全局工作台.md",
+                        "log": "全局复用与踩坑日志.md",
+                        "sop": "新项目创建SOP.md",
+                        "inbox": "记忆收件箱.md",
+                        "index": "工作空间项目索引.md",
+                    },
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "工作空间项目索引.md").write_text(
+            "# 工作空间项目索引\n\n"
+            "更新日期：2020-01-01\n\n"
+            "## 当前状态\n\n"
+            "- 当前最大项目编号：`Project_000`\n"
+            "- 当前项目总数：0\n"
+            "- 最近新增：\n",
+            encoding="utf-8",
+        )
+
+        res = self.run_tool("project", "new", "自动索引同步", "--owner", "codex")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        idx_text = (self.root / "工作空间项目索引.md").read_text(encoding="utf-8")
+        self.assertIn("- 当前最大项目编号：`Project_001`", idx_text)
+        self.assertIn("- 当前项目总数：1", idx_text)
+        self.assertIn("`Project_001_自动索引同步`", idx_text)
+        self.assertNotIn("2020-01-01", idx_text)
+
+    def test_git_precommit_hook_install_and_redline_guard(self) -> None:
+        import json
+
+        (self.root / "workspace.config.json").write_text(
+            json.dumps(
+                {
+                    "lang": "zh",
+                    "governance": {"tag_policy": "ascii-lower"},
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        hook_path = self.root / ".git" / "hooks" / "pre-commit"
+
+        st0 = self.run_tool("hook", "status", "--json")
+        self.assertEqual(st0.returncode, 0, st0.stderr)
+        self.assertFalse(json.loads(st0.stdout)["installed"])
+
+        # Refuse overwriting custom hook unless --force
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+        hook_path.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+        refuse = self.run_tool("hook", "install")
+        self.assertNotEqual(refuse.returncode, 0)
+
+        inst = self.run_tool("hook", "install", "--force")
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        st1 = self.run_tool("hook", "status", "--json")
+        self.assertTrue(json.loads(st1.stdout)["managed"])
+
+        # Real commit with clean EXP change must pass pre-commit hook (and never deadlock lock)
+        self.run_tool("exp", "add", "--title", "干净经验", "--tag", "git,hook", "--solution", "ok")
+        cm_ok = self.run_tool("commit", "-m", "chore: clean commit through pre-commit hook")
+        self.assertEqual(cm_ok.returncode, 0, cm_ok.stdout + cm_ok.stderr)
+
+        # Fake GitHub token in staged file must be blocked and masked
+        secret_tok = "ghp_" + ("A" * 36)
+        (self.root / "leak_test.txt").write_text(f"token={secret_tok}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "leak_test.txt"], cwd=self.root, check=True)
+        blk_sec = self.run_tool("check-staged")
+        self.assertNotEqual(blk_sec.returncode, 0)
+        self.assertNotIn(secret_tok, blk_sec.stdout + blk_sec.stderr)
+        self.assertIn("****", blk_sec.stderr)
+        subprocess.run(["git", "reset", "HEAD", "leak_test.txt"], cwd=self.root, check=True)
+        (self.root / "leak_test.txt").unlink()
+
+        # Staged non-ASCII tag under ascii-lower must be blocked by check-staged
+        log_file = self.root / "全局复用与踩坑日志.md"
+        orig_log = log_file.read_text(encoding="utf-8")
+        log_file.write_text(orig_log + "\n- 标签：#中文标签\n", encoding="utf-8")
+        subprocess.run(["git", "add", "全局复用与踩坑日志.md"], cwd=self.root, check=True)
+        blk_tag = self.run_tool("check-staged", "--json")
+        self.assertNotEqual(blk_tag.returncode, 0)
+        self.assertIn("ascii-lower", blk_tag.stdout)
+        subprocess.run(["git", "checkout", "--", "全局复用与踩坑日志.md"], cwd=self.root, check=True)
+
+        # Broken EXP count must be blocked by check-staged
+        log_file.write_text(orig_log.replace("现行条目（1 条）", "现行条目（99 条）"), encoding="utf-8")
+        subprocess.run(["git", "add", "全局复用与踩坑日志.md"], cwd=self.root, check=True)
+        blk_exp = self.run_tool("check-staged")
+        self.assertNotEqual(blk_exp.returncode, 0)
+        subprocess.run(["git", "checkout", "--", "全局复用与踩坑日志.md"], cwd=self.root, check=True)
+
+        un = self.run_tool("hook", "uninstall")
+        self.assertEqual(un.returncode, 0, un.stderr)
+        self.assertFalse(hook_path.exists())
+
+    def test_setup_hooks_preview_and_safe_merge(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            home = Path(fake_home)
+            prev = self.run_tool("setup", "--client", "claude", "--hooks", "--home-dir", str(home))
+            self.assertEqual(prev.returncode, 0, prev.stderr)
+            self.assertIn("SessionStart", prev.stdout)
+            self.assertIn("guard --warn-only", prev.stdout)
+
+            claude_dir = home / ".claude"
+            claude_dir.mkdir(parents=True)
+            settings_path = claude_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "env": {"ANTHROPIC_AUTH_TOKEN": "keep-this-untouched"},
+                        "includeCoAuthoredBy": False,
+                        "hooks": {
+                            "SessionStart": [{"hooks": [{"type": "command", "command": "echo existing-hook"}]}]
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            w1 = self.run_tool("setup", "--client", "claude", "--hooks", "--write", "--home-dir", str(home))
+            self.assertEqual(w1.returncode, 0, w1.stderr)
+            self.assertTrue((claude_dir / "settings.json.bak").is_file())
+            self.assertNotIn("keep-this-untouched", w1.stdout + w1.stderr)
+
+            w2 = self.run_tool("setup", "--client", "claude", "--hooks", "--write", "--home-dir", str(home))
+            self.assertEqual(w2.returncode, 0, w2.stderr)
+
+            merged = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["env"]["ANTHROPIC_AUTH_TOKEN"], "keep-this-untouched")
+            self.assertFalse(merged["includeCoAuthoredBy"])
+            # Existing custom hook + 1 idempotent managed SessionStart hook
+            self.assertEqual(len(merged["hooks"]["SessionStart"]), 2)
+            self.assertEqual(len(merged["hooks"]["Stop"]), 1)
+
+            g_warn = self.run_tool("guard", "--warn-only")
+            self.assertEqual(g_warn.returncode, 0, g_warn.stderr)
+
+    def test_bm25_bilingual_synonym_search_and_exp_recommend(self) -> None:
+        import json
+
+        (self.root / "workspace.config.json").write_text(
+            json.dumps(
+                {
+                    "lang": "zh",
+                    "search": {"synonyms": {"渲染黑屏": ["shader-fail"]}},
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.run_tool(
+            "exp", "add",
+            "--title", "Windows 下 Remotion 启用 ANGLE 渲染 Three.js WebGL",
+            "--tag", "remotion,threejs,webgl,windows",
+            "--phenomenon", "Chromium 无 GPU 回退时页面 blank",
+            "--solution", "chromiumOptions gl=angle",
+        )
+        self.run_tool(
+            "exp", "add",
+            "--title", "Excel 报表导出样式对齐",
+            "--tag", "data,excel",
+            "--solution", "openpyxl set column width",
+        )
+        self.run_tool(
+            "exp", "add",
+            "--title", "Shader 编译失败定位",
+            "--tag", "shader-fail",
+            "--solution", "检查 uniform 类型",
+        )
+
+        # Synonym recall: querying '黑屏' recalls WebGL/Three.js EXP-001
+        syn_res = self.run_tool("exp", "search", "黑屏", "--json")
+        self.assertEqual(syn_res.returncode, 0, syn_res.stderr)
+        syn_data = json.loads(syn_res.stdout)
+        self.assertGreaterEqual(syn_data["count"], 1)
+        self.assertEqual(syn_data["matches"][0]["id"], "EXP-001")
+
+        # Custom config synonym: '渲染黑屏' recalls 'shader-fail' EXP-003
+        cfg_res = self.run_tool("exp", "search", "渲染黑屏", "--json")
+        self.assertEqual(cfg_res.returncode, 0, cfg_res.stderr)
+        cfg_ids = [m["id"] for m in json.loads(cfg_res.stdout)["matches"]]
+        self.assertIn("EXP-003", cfg_ids)
+
+        # Recommend based on project context
+        self.run_tool("project", "new", "Remotion三维短片WebGL", "--owner", "codex")
+        rec_res = self.run_tool("exp", "recommend", "--project", "001", "--top", "2", "--json")
+        self.assertEqual(rec_res.returncode, 0, rec_res.stderr)
+        rec_data = json.loads(rec_res.stdout)
+        self.assertEqual(rec_data["recommendations"][0]["id"], "EXP-001")
+
+        # Brief should also surface EXP-001 at the top via BM25
+        br_res = self.run_tool("brief", "--project", "001", "--json")
+        self.assertEqual(br_res.returncode, 0, br_res.stderr)
+        br_data = json.loads(br_res.stdout)
+        self.assertEqual(br_data["relevant_exps"][0]["id"], "EXP-001")
+
+
 
 if __name__ == "__main__":
     unittest.main()

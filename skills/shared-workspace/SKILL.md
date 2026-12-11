@@ -29,19 +29,20 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | Trigger | Command |
 | --- | --- |
 | First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
-| Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
+| Before debugging, adding a library, or changing config | `exp search "keyword"` / `exp recommend --project 001` / `exp get EXP-001` |
 | Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
 | Reviewing staged inbox candidates (`promote`, `dismiss`, or `archive`) | `inbox list --status pending` (or `--status dismissed`), `inbox promote INBOX-001 INBOX-002 --tag "t1,t2"`, `inbox dismiss INBOX-003 --reason "..."`, or `inbox archive` |
 | Read-only project disk, cache & duplicate large-file audit | `project audit` (overview) or `project audit <id>` |
 | Cold-start context packet for Agents (privacy-safe) | `brief [--project 001] [--budget 3000] [--json]` |
 | Human-readable workspace overview & topic pitfall map | `digest [--write] [--days 7]` |
 | Workspace health check (config, EXP consistency, tags, bloat, index sync, Git) | `doctor` (or `doctor --strict`) |
-| Preview or write client MCP/rule configs | `setup --client all` (preview) or `setup --client codex --write` |
+| Preview or write client MCP/rule/hook configs | `setup --client all` (preview) or `setup --client claude --hooks --write` |
+| Install or inspect local Git pre-commit red-line guard | `hook install`, `hook status`, `hook uninstall`, or `check-staged` |
 | After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
 | Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
 | Finishing a phase or handing off to another agent | `handoff <id> --agent "<name>" --status "..." --done "..." --evidence "..." --todo "..."` |
-| Before ending the session | `guard` to check dirty files, then `commit -m "..."` |
+| Before ending the session | `guard` (or `guard --warn-only`) to check dirty files, then `commit -m "..."` |
 
 ## Operating Rules
 
@@ -63,6 +64,7 @@ python scripts/workspace_tool.py digest --write
 python scripts/workspace_tool.py status --guard --json
 python scripts/workspace_tool.py exp search "docker" --tag linux
 python scripts/workspace_tool.py exp search --list-tags
+python scripts/workspace_tool.py exp recommend --project 001 --top 5
 python scripts/workspace_tool.py exp get EXP-001
 python scripts/workspace_tool.py exp add --title "Non-root bind mount EACCES" --tag "docker,linux" --phenomenon "..." --cause "..." --solution "..." --criteria "..." --agent "claude-code"
 python scripts/workspace_tool.py exp update EXP-001 --note "Verified on Ubuntu 24.04" --agent "codex"
@@ -75,7 +77,8 @@ python scripts/workspace_tool.py inbox archive --dry-run
 python scripts/workspace_tool.py doctor
 python scripts/workspace_tool.py project new "ApiGateway" --owner "codex"
 python scripts/workspace_tool.py project audit 001
-python scripts/workspace_tool.py setup --client all
+python scripts/workspace_tool.py setup --client claude --hooks
+python scripts/workspace_tool.py hook install
 python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
 python scripts/workspace_tool.py guard
 python scripts/workspace_tool.py commit -m "docs: record EXP-001 and P001 handoff"

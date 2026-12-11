@@ -13,9 +13,11 @@ import datetime
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -32,7 +34,7 @@ else:
 DEFAULT_WORKSPACE_ROOT: Path | None = None
 
 # Keep this in sync with pyproject.toml; tests/test_cli_copies.py checks it.
-CLI_VERSION = "0.3.0"
+CLI_VERSION = "0.4.0"
 
 
 def cli_version() -> str:
@@ -87,6 +89,30 @@ DEFAULT_GOVERNANCE_CFG = {
     "log_warn_kb": 80,
     "inbox_archive_warn_count": 10,
 }
+
+DEFAULT_SYNONYM_GROUPS: list[tuple[str, ...]] = [
+    ("权限", "permission", "eacces", "denied", "access", "提权", "uac"),
+    ("黑屏", "webgl", "rendering", "blank", "angle", "threejs", "gpu", "渲染"),
+    ("乱码", "encoding", "utf8", "utf-8", "gbk", "bom", "mojibake", "编码"),
+    ("并发", "concurrency", "lock", "race", "toctou", "竞态", "锁"),
+    ("字幕", "subtitle", "tts", "caption", "配音", "静音窗", "silencedetect"),
+    ("封面", "cover", "thumbnail", "首帧", "点击率"),
+    ("视频", "video", "remotion", "ffmpeg", "mp4", "short-video", "短视频"),
+    ("文档", "docx", "ooxml", "word", "ppt", "排版", "解锁"),
+    ("代理", "proxy", "network", "tls", "tun", "中转", "relay", "重连"),
+    ("自启", "autostart", "schtasks", "daemon", "守护", "计划任务"),
+    ("沙箱", "sandbox", "powershell", "reg", "黑名单", "拦截"),
+    ("行情", "akshare", "curl_cffi", "stdout", "吞掉", "量化"),
+]
+
+HOOK_MARKER = "# managed-by: agent-shared-workspace"
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Private Key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
+    ("OpenAI/API Secret Key", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("PyPI API Token", re.compile(r"\bpypi-[A-Za-z0-9_-]{40,}\b")),
+]
 
 CONFIG_FILENAME = "workspace.config.json"
 LOCK_FILENAME = ".workspace.lock"
@@ -205,22 +231,88 @@ def _resolve_preferences_path(root: Path, lang: str, files: dict[str, str], boar
     return board_path.with_name("用户工作方式与偏好记忆.md")
 
 
-WORKSPACE_ROOT = resolve_workspace_root()
-WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT = load_workspace_config(WORKSPACE_ROOT)
-WORKSPACE_GOVERNANCE = load_governance_config(WORKSPACE_ROOT)
-WORKSPACE_TAG_POLICY = str(WORKSPACE_GOVERNANCE["tag_policy"])
-WORKSPACE_LOG_WARN_KB = int(WORKSPACE_GOVERNANCE["log_warn_kb"])
-WORKSPACE_INBOX_ARCHIVE_WARN = int(WORKSPACE_GOVERNANCE["inbox_archive_warn_count"])
-GLOBAL_LOG = WORKSPACE_ROOT / WORKSPACE_FILES["log"]
-GLOBAL_BOARD = WORKSPACE_ROOT / WORKSPACE_FILES["board"]
-SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
-AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
-GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
-GLOBAL_INBOX_ARCHIVE = _resolve_inbox_archive_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_INBOX)
-GLOBAL_DIGEST = _resolve_digest_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
-GLOBAL_PREFERENCES = _resolve_preferences_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
-GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
-LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
+def _load_search_synonyms(root: Path) -> list[set[str]]:
+    """Load default bilingual synonym groups merged with optional workspace.config.json search.synonyms."""
+    groups: list[set[str]] = [set(g) for g in DEFAULT_SYNONYM_GROUPS]
+    cfg_path = root / CONFIG_FILENAME
+    if not cfg_path.is_file():
+        return groups
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return groups
+        search_cfg = data.get("search")
+        if not isinstance(search_cfg, dict):
+            return groups
+        raw_syn = search_cfg.get("synonyms")
+        if isinstance(raw_syn, dict):
+            for k, vals in raw_syn.items():
+                if not isinstance(vals, list):
+                    continue
+                grp = {str(k).strip().lower()} | {str(v).strip().lower() for v in vals if str(v).strip()}
+                grp.discard("")
+                if len(grp) >= 2:
+                    groups.append(grp)
+        elif isinstance(raw_syn, list):
+            for row in raw_syn:
+                if not isinstance(row, list):
+                    continue
+                grp = {str(v).strip().lower() for v in row if str(v).strip()}
+                grp.discard("")
+                if len(grp) >= 2:
+                    groups.append(grp)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return groups
+
+
+def _configure_workspace_globals(root: Path) -> None:
+    """Bind module-level workspace paths and config from the resolved root."""
+    global WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT
+    global WORKSPACE_GOVERNANCE, WORKSPACE_TAG_POLICY, WORKSPACE_LOG_WARN_KB, WORKSPACE_INBOX_ARCHIVE_WARN
+    global WORKSPACE_SEARCH_SYNONYMS
+    global GLOBAL_LOG, GLOBAL_BOARD, SOP_FILE, AGENTS_FILE
+    global GLOBAL_INBOX, GLOBAL_INBOX_ARCHIVE, GLOBAL_DIGEST, GLOBAL_PREFERENCES, GLOBAL_INDEX, LOCK_FILE
+
+    WORKSPACE_ROOT = root.expanduser().resolve()
+    WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT = load_workspace_config(WORKSPACE_ROOT)
+    WORKSPACE_GOVERNANCE = load_governance_config(WORKSPACE_ROOT)
+    WORKSPACE_TAG_POLICY = str(WORKSPACE_GOVERNANCE["tag_policy"])
+    WORKSPACE_LOG_WARN_KB = int(WORKSPACE_GOVERNANCE["log_warn_kb"])
+    WORKSPACE_INBOX_ARCHIVE_WARN = int(WORKSPACE_GOVERNANCE["inbox_archive_warn_count"])
+    WORKSPACE_SEARCH_SYNONYMS = _load_search_synonyms(WORKSPACE_ROOT)
+    GLOBAL_LOG = WORKSPACE_ROOT / WORKSPACE_FILES["log"]
+    GLOBAL_BOARD = WORKSPACE_ROOT / WORKSPACE_FILES["board"]
+    SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
+    AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
+    GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
+    GLOBAL_INBOX_ARCHIVE = _resolve_inbox_archive_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_INBOX)
+    GLOBAL_DIGEST = _resolve_digest_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
+    GLOBAL_PREFERENCES = _resolve_preferences_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_BOARD)
+    GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
+    LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
+
+
+WORKSPACE_ROOT: Path = Path.cwd().resolve()
+WORKSPACE_LANG: str = "zh"
+WORKSPACE_FILES: dict[str, str] = dict(DEFAULT_FILES_ZH)
+WORKSPACE_PROJECT: dict[str, str] = dict(DEFAULT_PROJECT_CFG)
+WORKSPACE_GOVERNANCE: dict[str, Any] = dict(DEFAULT_GOVERNANCE_CFG)
+WORKSPACE_TAG_POLICY: str = "normalize"
+WORKSPACE_LOG_WARN_KB: int = 80
+WORKSPACE_INBOX_ARCHIVE_WARN: int = 10
+WORKSPACE_SEARCH_SYNONYMS: list[set[str]] = [set(g) for g in DEFAULT_SYNONYM_GROUPS]
+GLOBAL_LOG: Path = WORKSPACE_ROOT / DEFAULT_FILES_ZH["log"]
+GLOBAL_BOARD: Path = WORKSPACE_ROOT / DEFAULT_FILES_ZH["board"]
+SOP_FILE: Path = WORKSPACE_ROOT / DEFAULT_FILES_ZH["sop"]
+AGENTS_FILE: Path = WORKSPACE_ROOT / DEFAULT_FILES_ZH["agents"]
+GLOBAL_INBOX: Path = WORKSPACE_ROOT / DEFAULT_FILES_ZH["inbox"]
+GLOBAL_INBOX_ARCHIVE: Path = _resolve_inbox_archive_path(WORKSPACE_ROOT, "zh", DEFAULT_FILES_ZH, GLOBAL_INBOX)
+GLOBAL_DIGEST: Path = _resolve_digest_path(WORKSPACE_ROOT, "zh", DEFAULT_FILES_ZH, GLOBAL_BOARD)
+GLOBAL_PREFERENCES: Path = _resolve_preferences_path(WORKSPACE_ROOT, "zh", DEFAULT_FILES_ZH, GLOBAL_BOARD)
+GLOBAL_INDEX: Path | None = None
+LOCK_FILE: Path = WORKSPACE_ROOT / LOCK_FILENAME
+_configure_workspace_globals(resolve_workspace_root())
 
 
 def _emit_json(command: str, ok: bool, data: dict[str, Any]) -> None:
@@ -232,11 +324,6 @@ def _emit_json(command: str, ok: bool, data: dict[str, Any]) -> None:
         **data,
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
-AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
-GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
-GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
-LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
 
 
 # -------------------------------------------------------------
@@ -861,6 +948,180 @@ def cmd_exp_list_tags(json_output: bool = False) -> None:
         print(f"#{key} ({cnt})")
 
 
+def _tokenize_bilingual(text: str) -> list[str]:
+    """Tokenize mixed English/ASCII identifiers and Chinese text (2-grams) for in-memory BM25."""
+    tokens: list[str] = []
+    lower = text.lower()
+    for raw_tok in re.findall(r"[a-z0-9][a-z0-9_-]*", lower):
+        if len(raw_tok) >= 2 and not raw_tok.isdigit() and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_tok):
+            tokens.append(raw_tok)
+        if "-" in raw_tok or "_" in raw_tok:
+            for part in re.split(r"[-_]+", raw_tok):
+                if len(part) >= 2 and not part.isdigit() and part != raw_tok:
+                    tokens.append(part)
+    for run in re.findall(r"[\u4e00-\u9fff]+", lower):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.append(run[i : i + 2])
+    return tokens
+
+
+def _expand_query_terms(
+    query: str,
+    query_tokens: list[str],
+    synonym_groups: list[set[str]],
+) -> tuple[list[str], list[str]]:
+    """Expand query tokens via bidirectional synonym groups into (direct_terms, expanded_terms)."""
+    direct_terms: list[str] = []
+    seen_direct: set[str] = set()
+    for tok in query_tokens:
+        if tok not in seen_direct:
+            seen_direct.add(tok)
+            direct_terms.append(tok)
+
+    q_lower = query.lower().strip()
+    expanded_terms: list[str] = []
+    seen_exp: set[str] = set()
+
+    for grp in synonym_groups:
+        hit = any(tok in grp for tok in seen_direct)
+        if not hit and q_lower:
+            for term in grp:
+                if any("\u4e00" <= ch <= "\u9fff" for ch in term) and len(term) >= 2 and term in q_lower:
+                    hit = True
+                    break
+        if not hit:
+            continue
+        for syn in sorted(grp):
+            cand_toks = [syn] + _tokenize_bilingual(syn)
+            for ct in cand_toks:
+                if ct and ct not in seen_direct and ct not in seen_exp:
+                    seen_exp.add(ct)
+                    expanded_terms.append(ct)
+    return direct_terms, expanded_terms
+
+
+def _bm25_rank_entries(
+    entries: list[dict[str, Any]],
+    query: str = "",
+    required_tags: list[str] | None = None,
+    synonym_groups: list[set[str]] | None = None,
+    top: int | None = None,
+) -> list[dict[str, Any]]:
+    """Zero-cache in-memory BM25 + bilingual + synonym ranker over parsed EXP entries."""
+    req_tags = [t.lower() for t in (required_tags or [])]
+    filtered = [
+        item
+        for item in entries
+        if not req_tags or all(req in item["tags"] for req in req_tags)
+    ]
+    if not filtered:
+        return []
+
+    q_clean = query.strip()
+    if not q_clean:
+        capped = filtered[:top] if top is not None else filtered
+        return [
+            {"entry": it, "score": 1.0, "matched_terms": list(req_tags)}
+            for it in capped
+        ]
+
+    groups = synonym_groups if synonym_groups is not None else WORKSPACE_SEARCH_SYNONYMS
+    q_tokens = _tokenize_bilingual(q_clean)
+    direct_terms, expanded_terms = _expand_query_terms(q_clean, q_tokens, groups)
+
+    doc_tfs: list[dict[str, int]] = []
+    doc_lens: list[int] = []
+    df: dict[str, int] = {}
+
+    for it in filtered:
+        weighted_text = "\n".join(
+            [
+                it["id"],
+                it["id"],
+                it["title"],
+                it["title"],
+                it["title"],
+                " ".join(it["tags"]),
+                " ".join(it["tags"]),
+                " ".join(it["tags"]),
+                it["body"],
+            ]
+        )
+        toks = _tokenize_bilingual(weighted_text)
+        tf: dict[str, int] = {}
+        for tok in toks:
+            tf[tok] = tf.get(tok, 0) + 1
+        doc_tfs.append(tf)
+        doc_lens.append(len(toks))
+        for tok in tf:
+            df[tok] = df.get(tok, 0) + 1
+
+    n_docs = len(filtered)
+    avgdl = (sum(doc_lens) / n_docs) if n_docs else 1.0
+    if avgdl <= 0:
+        avgdl = 1.0
+    k1 = 1.5
+    b = 0.75
+    q_lower = q_clean.lower()
+
+    ranked: list[tuple[float, int, dict[str, Any], list[str]]] = []
+    for idx, it in enumerate(filtered):
+        tf = doc_tfs[idx]
+        dl = doc_lens[idx]
+        score = 0.0
+        term_hits: list[tuple[float, str]] = []
+
+        for term in direct_terms:
+            freq = tf.get(term, 0)
+            if freq <= 0:
+                continue
+            term_df = df.get(term, 0)
+            idf = math.log(1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5))
+            denom = freq + k1 * (1.0 - b + b * (dl / avgdl))
+            t_score = idf * ((freq * (k1 + 1.0)) / denom)
+            score += t_score
+            term_hits.append((t_score, term))
+
+        for term in expanded_terms:
+            freq = tf.get(term, 0)
+            if freq <= 0:
+                continue
+            term_df = df.get(term, 0)
+            idf = math.log(1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5))
+            denom = freq + k1 * (1.0 - b + b * (dl / avgdl))
+            t_score = 0.6 * idf * ((freq * (k1 + 1.0)) / denom)
+            score += t_score
+            term_hits.append((t_score, f"{term}(同义)"))
+
+        term_hits.sort(key=lambda pair: (-pair[0], pair[1]))
+        matched = [label for _ts, label in term_hits]
+
+        combined_lower = "\n".join(part for part in (it["row"], it["body"]) if part).lower()
+        eid_lower = it["id"].lower()
+        if q_lower == eid_lower or eid_lower in q_lower:
+            score += 10.0
+            if it["id"] not in matched:
+                matched.insert(0, it["id"])
+        if q_lower in combined_lower:
+            score += 3.0
+            if not matched:
+                matched.append(q_clean)
+
+        if score > 0.0:
+            ranked.append((score, idx, it, matched[:8]))
+
+    ranked.sort(key=lambda row: (-row[0], row[1]))
+    if top is not None:
+        ranked = ranked[:top]
+    return [
+        {"entry": it, "score": round(sc, 4), "matched_terms": m_terms}
+        for sc, _idx, it, m_terms in ranked
+    ]
+
+
 def cmd_exp_search(
     query: str = "",
     raw_tags: list[str] | None = None,
@@ -881,14 +1142,13 @@ def cmd_exp_search(
         sys.exit(1)
 
     entries = _load_exp_entries()
+    ranked_hits = _bm25_rank_entries(
+        entries,
+        query=query,
+        required_tags=tags,
+        synonym_groups=WORKSPACE_SEARCH_SYNONYMS,
+    )
     q_lower = query.lower()
-    matched_items: list[dict[str, Any]] = []
-    for item in entries:
-        combined_text = "\n".join(part for part in (item["row"], item["body"]) if part)
-        q_ok = (not q_lower) or (q_lower in combined_text.lower())
-        t_ok = (not tags) or all(req in item["tags"] for req in tags)
-        if q_ok and t_ok:
-            matched_items.append(item)
 
     if json_output:
         _emit_json(
@@ -897,17 +1157,19 @@ def cmd_exp_search(
             {
                 "query": query,
                 "tags": tags,
-                "count": len(matched_items),
+                "count": len(ranked_hits),
                 "matches": [
                     {
-                        "id": it["id"],
-                        "date": it["date"],
-                        "type": it["type"],
-                        "title": it["title"],
-                        "location": it["location"],
-                        "tags": it["tags"],
+                        "id": hit["entry"]["id"],
+                        "date": hit["entry"]["date"],
+                        "type": hit["entry"]["type"],
+                        "title": hit["entry"]["title"],
+                        "location": hit["entry"]["location"],
+                        "tags": hit["entry"]["tags"],
+                        "score": hit["score"],
+                        "matched_terms": hit["matched_terms"],
                     }
-                    for it in matched_items
+                    for hit in ranked_hits
                 ],
             },
         )
@@ -920,11 +1182,15 @@ def cmd_exp_search(
         cond_parts.append("标签: " + " ".join(f"#{t}" for t in tags))
     print(f"=== 搜索踩坑与复用经验 ({'，'.join(cond_parts)}) ===")
 
-    for item in matched_items:
+    for hit in ranked_hits:
+        item = hit["entry"]
         row_line = item["row"]
         detail_src = item["body"]
+        syn_hits = [t for t in hit["matched_terms"] if "(同义)" in t]
         if row_line:
             print(row_line)
+            if syn_hits:
+                print(f"  -> 关联命中: {', '.join(hit['matched_terms'][:5])} (score={hit['score']:.2f})")
             if q_lower and q_lower not in row_line.lower() and detail_src:
                 snippet = "\n".join(detail_src.splitlines()[:6])
                 print(f"{snippet}\n---")
@@ -932,10 +1198,93 @@ def cmd_exp_search(
             snippet = "\n".join(detail_src.splitlines()[:10])
             print(f"\n{snippet}\n---")
 
-    if not matched_items:
+    if not ranked_hits:
         print("无匹配经验条目。")
     else:
-        print(f"\n共找到 {len(matched_items)} 条匹配记录。使用 'exp get EXP-xxx' 查看具体详情。")
+        print(f"\n共找到 {len(ranked_hits)} 条匹配记录。使用 'exp get EXP-xxx' 查看具体详情。")
+
+
+def cmd_exp_recommend(
+    proj_key: str | None = None,
+    query: str = "",
+    top: int = 5,
+    json_output: bool = False,
+) -> None:
+    """Recommend top relevant EXP entries based on project context and/or natural-language query."""
+    if not GLOBAL_LOG.exists():
+        print(f"Error: {GLOBAL_LOG} not found.", file=sys.stderr)
+        sys.exit(1)
+
+    top = max(1, int(top))
+    proj_dir_name = ""
+    seed_parts: list[str] = []
+    if proj_key:
+        p_dir = find_project_dir(proj_key)
+        if not p_dir:
+            print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
+            sys.exit(1)
+        proj_dir_name = p_dir.name
+        ctx = _extract_project_brief_context(p_dir)
+        seed_parts.extend([ctx["dir"], ctx["spec_excerpt"], ctx["latest_handoff"]])
+    if query.strip():
+        seed_parts.append(query.strip())
+
+    seed_text = "\n".join(part for part in seed_parts if part.strip()).strip()
+    if not seed_text:
+        print("错误: 请至少提供 --project 或 --query 参数用于推荐。", file=sys.stderr)
+        sys.exit(1)
+
+    entries = _load_exp_entries()
+    ranked = _bm25_rank_entries(
+        entries,
+        query=seed_text,
+        synonym_groups=WORKSPACE_SEARCH_SYNONYMS,
+        top=top,
+    )
+
+    if json_output:
+        _emit_json(
+            "exp recommend",
+            True,
+            {
+                "project": proj_dir_name,
+                "query": query,
+                "top": top,
+                "count": len(ranked),
+                "recommendations": [
+                    {
+                        "id": hit["entry"]["id"],
+                        "date": hit["entry"]["date"],
+                        "type": hit["entry"]["type"],
+                        "title": hit["entry"]["title"],
+                        "location": hit["entry"]["location"],
+                        "tags": hit["entry"]["tags"],
+                        "score": hit["score"],
+                        "matched_terms": hit["matched_terms"],
+                    }
+                    for hit in ranked
+                ],
+            },
+        )
+        return
+
+    header_bits: list[str] = []
+    if proj_dir_name:
+        header_bits.append(f"项目: {proj_dir_name}")
+    if query.strip():
+        header_bits.append(f"描述: {query.strip()}")
+    print(f"=== 智能推荐历史避坑经验 ({' | '.join(header_bits)}，Top {top}) ===")
+    if not ranked:
+        print("暂未匹配到强相关历史经验。")
+        return
+    for idx, hit in enumerate(ranked, start=1):
+        it = hit["entry"]
+        tags_str = " ".join(f"#{t}" for t in it["tags"])
+        why_str = ", ".join(hit["matched_terms"][:6])
+        print(f"{idx}. [{it['id']}] {it['title']} (score={hit['score']:.2f})")
+        print(f"   标签: {tags_str or '（无）'} | 位置: {it['location']}")
+        if why_str:
+            print(f"   命中原因: {why_str}")
 
 
 def cmd_exp_get(exp_id: str, json_output: bool = False) -> None:
@@ -1937,8 +2286,64 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
             write_text(GLOBAL_BOARD, updated_board)
             print(f"已自动登记到 {GLOBAL_BOARD.name} 项目登记表。")
 
+        _sync_project_index_on_new(dir_name, next_id, today)
+
     print(f"成功创建新项目：{dir_name}")
     print(f"路径: {proj_dir}")
+
+
+def _sync_project_index_on_new(dir_name: str, next_id: int, today: str) -> bool:
+    """Sync GLOBAL_INDEX (if configured and present) when creating a project via project new."""
+    if GLOBAL_INDEX is None or not GLOBAL_INDEX.is_file():
+        return False
+    text = read_text(GLOBAL_INDEX)
+    prefix = WORKSPACE_PROJECT["prefix"]
+    max_badge = f"`{prefix}{next_id:03d}`"
+    total_projs = sum(
+        1
+        for entry in WORKSPACE_ROOT.iterdir()
+        if entry.is_dir() and PROJECT_DIR_RE.match(entry.name)
+    )
+
+    updated = re.sub(
+        r"^更新日期[：:].*$",
+        lambda _m: f"更新日期：{today}",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r"^(-\s*当前最大项目编号[：:]\s*)(?:`[^`\n]+`|Project_?\d+)",
+        lambda m: f"{m.group(1)}{max_badge}",
+        updated,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r"^(-\s*当前项目总数[：:]\s*)\d+",
+        lambda m: f"{m.group(1)}{total_projs}",
+        updated,
+        count=1,
+        flags=re.MULTILINE,
+    )
+
+    if dir_name not in updated:
+        m_rec = re.search(
+            r"(^-\s*最近新增[：:]\s*(?:\n[ \t]+-\s+[^\n]*)*)",
+            updated,
+            re.MULTILINE,
+        )
+        if m_rec:
+            pos = m_rec.end()
+            updated = updated[:pos] + f"\n  - `{dir_name}`" + updated[pos:]
+        else:
+            updated = updated.rstrip() + f"\n\n- `{dir_name}`\n"
+
+    if updated != text:
+        write_text(GLOBAL_INDEX, updated)
+        print(f"已同步更新项目索引: {GLOBAL_INDEX.name}")
+        return True
+    return False
 
 
 def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> None:
@@ -2258,20 +2663,255 @@ def cmd_project_audit(
 # -------------------------------------------------------------
 # Status, Guard and Git Operations
 # -------------------------------------------------------------
-def cmd_guard() -> None:
+def cmd_guard(warn_only: bool = False) -> None:
     is_repo, dirty_lines, err = get_dirty_files()
     if not is_repo:
+        if warn_only:
+            return
         print(f"[GUARD ERROR] 当前目录不是有效的 Git 仓库：{err}", file=sys.stderr)
         sys.exit(2)
 
     if dirty_lines:
+        if warn_only:
+            print(f"[GUARD REMINDER] 工作区尚有 {len(dirty_lines)} 项未提交改动，收尾前记得运行 `agent-workspace commit -m \"...\"`。")
+            return
         print(f"[GUARD WARNING] 检测到 {len(dirty_lines)} 项未提交的工作区变更！")
         for line in dirty_lines:
             print(f"  {line}")
-        print('建议立即固化版本：python workspace_tool.py commit -m "<变更说明>"')
+        print('建议立即固化版本：agent-workspace commit -m "<变更说明>"')
         sys.exit(1)
 
     print("[GUARD OK] 工作树干净，无未提交改动。")
+
+
+def _mask_secret(token: str) -> str:
+    """Mask sensitive tokens before printing diagnostics so secrets never leak to stdout/logs."""
+    if len(token) <= 8:
+        return "****"
+    return f"{token[:4]}****{token[-2:]}"
+
+
+def _read_staged_or_disk_text(path: Path) -> str | None:
+    """Read staged index blob for path relative to WORKSPACE_ROOT, falling back to disk."""
+    try:
+        rel_posix = path.resolve().relative_to(WORKSPACE_ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        return read_text(path) if path.is_file() else None
+    res = run_git(["-c", "core.quotepath=false", "show", f":0:{rel_posix}"])
+    if res.returncode == 0:
+        return res.stdout
+    return read_text(path) if path.is_file() else None
+
+
+def _build_precommit_hook_script() -> str:
+    return (
+        "#!/bin/sh\n"
+        f"{HOOK_MARKER}\n"
+        "# Soft pre-commit red-line guard (blocks only EXP corruption, ascii-lower tag violations on staged additions, and secret leaks)\n"
+        "export PYTHONUTF8=1\n"
+        "export PYTHONIOENCODING=utf-8\n"
+        'WS_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"\n'
+        "if command -v agent-workspace >/dev/null 2>&1; then\n"
+        '  agent-workspace --workspace "$WS_ROOT" check-staged\n'
+        "elif command -v python3 >/dev/null 2>&1; then\n"
+        '  python3 -m agent_shared_workspace.cli --workspace "$WS_ROOT" check-staged\n'
+        "else\n"
+        '  python -m agent_shared_workspace.cli --workspace "$WS_ROOT" check-staged\n'
+        "fi\n"
+    )
+
+
+def _resolve_precommit_hook_path() -> Path:
+    ok_repo, repo_err = _verify_workspace_git_repo()
+    if not ok_repo:
+        print(f"错误: {repo_err}", file=sys.stderr)
+        sys.exit(1)
+    res = run_git(["rev-parse", "--git-path", "hooks/pre-commit"])
+    if res.returncode != 0 or not res.stdout.strip():
+        print(f"错误: 无法解析 Git hook 路径: {res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    raw_path = Path(res.stdout.strip())
+    return raw_path if raw_path.is_absolute() else (WORKSPACE_ROOT / raw_path).resolve()
+
+
+def cmd_check_staged(json_output: bool = False) -> None:
+    """Read-only staged red-line guard (never acquires WorkspaceLock so pre-commit cannot deadlock)."""
+    ok_repo, repo_err = _verify_workspace_git_repo()
+    if not ok_repo:
+        if json_output:
+            _emit_json("check-staged", False, {"passed": False, "error_count": 1, "errors": [repo_err]})
+        else:
+            print(f"[CHECK-STAGED ERROR] {repo_err}", file=sys.stderr)
+        sys.exit(2)
+
+    errors: list[str] = []
+
+    # 1. EXP structural hard errors only (never block on historical warnings)
+    log_text = _read_staged_or_disk_text(GLOBAL_LOG)
+    if log_text is not None:
+        m_cnt = re.search(r"### 现行条目（(\d+)\s*条）|### Active Entries \((\d+)\)", log_text)
+        declared_count = int(m_cnt.group(1) or m_cnt.group(2)) if m_cnt else None
+        row_ids: list[str] = []
+        non_sunk_ids: list[str] = []
+        for line in log_text.splitlines():
+            m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
+            if m_row:
+                eid = _normalize_exp_id(m_row.group(1))
+                row_ids.append(eid)
+                parts = [p.strip() for p in line.split("|")]
+                loc = parts[5] if len(parts) >= 6 else ""
+                if "下沉" not in loc and "sunk" not in loc.lower():
+                    non_sunk_ids.append(eid)
+
+        if declared_count is not None and declared_count != len(row_ids):
+            errors.append(
+                f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(row_ids)} 行。"
+            )
+        seen_ids: set[str] = set()
+        dup_ids: set[str] = set()
+        for eid in row_ids:
+            if eid in seen_ids:
+                dup_ids.add(eid)
+            seen_ids.add(eid)
+        if dup_ids:
+            errors.append(f"发现重复 EXP 编号: {', '.join(sorted(dup_ids))}")
+        missing_bodies = [
+            eid
+            for eid in non_sunk_ids
+            if not re.search(rf"^###?\s+{re.escape(eid)}\b", log_text, re.MULTILINE)
+        ]
+        if missing_bodies:
+            errors.append(f"以下非下沉 EXP 缺少正文段落: {', '.join(missing_bodies)}")
+
+    # 2. Staged diff inspection: high-risk secrets & staged ascii-lower tag violations
+    try:
+        log_rel = GLOBAL_LOG.resolve().relative_to(WORKSPACE_ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        log_rel = GLOBAL_LOG.name
+    try:
+        inbox_rel = GLOBAL_INBOX.resolve().relative_to(WORKSPACE_ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        inbox_rel = GLOBAL_INBOX.name
+
+    diff_res = run_git(["-c", "core.quotepath=false", "diff", "--cached", "-U0", "--no-color"])
+    if diff_res.returncode == 0 and diff_res.stdout:
+        current_file = ""
+        for raw_ln in diff_res.stdout.splitlines():
+            if raw_ln.startswith("+++ "):
+                target_spec = raw_ln[4:].strip()
+                if target_spec == "/dev/null":
+                    current_file = ""
+                else:
+                    target_spec = target_spec.strip('"')
+                    if target_spec.startswith("b/"):
+                        target_spec = target_spec[2:]
+                    current_file = target_spec.replace("\\", "/")
+                continue
+            if not raw_ln.startswith("+") or raw_ln.startswith("+++"):
+                continue
+            added = raw_ln[1:]
+            for label, pat in SECRET_PATTERNS:
+                for m_sec in pat.finditer(added):
+                    errors.append(
+                        f"已暂存文件 `{current_file or '<staged>'}` 疑似包含明文凭证 ({label}: {_mask_secret(m_sec.group(0))})，已拦截提交。"
+                    )
+
+            if WORKSPACE_TAG_POLICY == "ascii-lower" and current_file in (log_rel, inbox_rel):
+                stripped_add = added.lstrip()
+                if stripped_add.startswith(("| EXP-", "### EXP-", "- 标签：", "- Tags:", "标签：", "Tags:", "## INBOX-")):
+                    for tag in extract_hashtags(added):
+                        if not ASCII_LOWER_TAG_RE.match(tag):
+                            errors.append(
+                                f"已暂存 `{current_file}` 新增非全小写英文标签 #{tag}（当前策略 tag_policy=ascii-lower）。"
+                            )
+
+    passed = len(errors) == 0
+    if json_output:
+        _emit_json(
+            "check-staged",
+            passed,
+            {"passed": passed, "error_count": len(errors), "errors": errors},
+        )
+        if not passed:
+            sys.exit(1)
+        return
+
+    if passed:
+        print("[CHECK-STAGED OK] 红线校验通过（无 EXP 损坏、标签违规或明文凭证风险）。")
+        return
+
+    print(f"[CHECK-STAGED BLOCKED] 发现 {len(errors)} 项红线错误，已阻断提交：", file=sys.stderr)
+    for err_msg in errors:
+        print(f"  - {err_msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_hook(action: str, force: bool = False, json_output: bool = False) -> None:
+    hook_path = _resolve_precommit_hook_path()
+    exists = hook_path.exists()
+    managed = False
+    executable = False
+    if exists:
+        try:
+            managed = HOOK_MARKER in read_text(hook_path)
+        except OSError:
+            managed = False
+        executable = bool(hook_path.stat().st_mode & stat.S_IXUSR) if os.name != "nt" else True
+
+    if action == "status":
+        if json_output:
+            _emit_json(
+                "hook status",
+                True,
+                {
+                    "hook_path": str(hook_path),
+                    "installed": exists,
+                    "managed": managed,
+                    "executable": executable,
+                },
+            )
+            return
+        if not exists:
+            print(f"pre-commit hook 状态: 未安装 ({hook_path})")
+        elif managed:
+            print(f"pre-commit hook 状态: 已安装且受 agent-shared-workspace 托管 ({hook_path})")
+        else:
+            print(f"pre-commit hook 状态: 存在非受管自定义 hook ({hook_path})")
+        return
+
+    if action == "install":
+        if exists and not managed and not force:
+            print(
+                f"错误: 检测到已存在的自定义 hook `{hook_path}`，拒绝覆盖；如需接管请追加 `--force`。",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+        hook_path.write_bytes(_build_precommit_hook_script().encode("utf-8"))
+        try:
+            current_mode = hook_path.stat().st_mode
+            hook_path.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+        print(f"[OK] 已安装工作空间 pre-commit 红线守卫 -> {hook_path}")
+        return
+
+    if action == "uninstall":
+        if not exists:
+            print(f"pre-commit hook 未安装，无需卸载 ({hook_path})。")
+            return
+        if not managed:
+            print(
+                f"错误: `{hook_path}` 不是受 agent-shared-workspace 托管的 hook，拒绝删除。",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        hook_path.unlink()
+        print(f"[OK] 已卸载受管 pre-commit hook: {hook_path}")
+        return
+
+    print(f"错误: 未知 hook 操作 {action!r}", file=sys.stderr)
+    sys.exit(1)
 
 
 CLOSED_STATUS_MARKERS = (
@@ -2738,6 +3378,93 @@ def _write_cursor_mcp_json(target: Path, server_cfg: dict[str, Any]) -> Path | N
     return bak_path
 
 
+def _build_claude_hooks_payload(ws_root: Path) -> dict[str, list[dict[str, Any]]]:
+    ws_quoted = str(ws_root).replace('"', '\\"')
+    return {
+        "SessionStart": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f'agent-workspace --workspace "{ws_quoted}" brief --budget 1800',
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f'agent-workspace --workspace "{ws_quoted}" guard --warn-only',
+                    }
+                ]
+            }
+        ],
+    }
+
+
+def _write_claude_settings_hooks(target: Path, ws_root: Path) -> Path | None:
+    """Safely merge managed SessionStart/Stop hooks into Claude settings.json while preserving env and other keys."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    bak_path: Path | None = None
+    data: dict[str, Any] = {}
+    if target.exists():
+        raw = read_text(target).strip()
+        if raw:
+            try:
+                loaded = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                print(f"错误: {target} 不是有效 JSON，已中止写入以防破坏原配置: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(loaded, dict):
+                print(f"错误: {target} 根节点必须是 JSON 对象。", file=sys.stderr)
+                sys.exit(1)
+            data = loaded
+        bak_path = target.with_name(f"{target.name}.bak")
+        shutil.copy2(target, bak_path)
+
+    hooks_obj = data.setdefault("hooks", {})
+    if not isinstance(hooks_obj, dict):
+        print(f"错误: {target} 中的 hooks 必须是 JSON 对象。", file=sys.stderr)
+        sys.exit(1)
+
+    desired = _build_claude_hooks_payload(ws_root)
+    for event_name, desired_entries in desired.items():
+        marker_sub = "brief --budget" if event_name == "SessionStart" else "guard --warn-only"
+        existing_list = hooks_obj.get(event_name)
+        if existing_list is None:
+            hooks_obj[event_name] = list(desired_entries)
+            continue
+        if not isinstance(existing_list, list):
+            print(f"错误: {target} 中的 hooks.{event_name} 必须是 JSON 数组。", file=sys.stderr)
+            sys.exit(1)
+
+        replaced = False
+        new_list: list[Any] = []
+        for item in existing_list:
+            is_managed = False
+            if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+                for h_item in item["hooks"]:
+                    if isinstance(h_item, dict):
+                        cmd_val = str(h_item.get("command", ""))
+                        if "agent-workspace" in cmd_val and marker_sub in cmd_val:
+                            is_managed = True
+                            break
+            if is_managed:
+                if not replaced:
+                    new_list.append(desired_entries[0])
+                    replaced = True
+            else:
+                new_list.append(item)
+        if not replaced:
+            new_list.append(desired_entries[0])
+        hooks_obj[event_name] = new_list
+
+    write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return bak_path
+
+
 def cmd_setup(
     client: str = "all",
     lang: str | None = None,
@@ -2745,8 +3472,9 @@ def cmd_setup(
     command_mode: str = "auto",
     write: bool = False,
     home_dir: str | None = None,
+    include_hooks: bool = False,
 ) -> None:
-    """Preview (default) or safely write (--write) multi-client MCP & thin rule configs."""
+    """Preview (default) or safely write (--write) multi-client MCP, thin rules, and optional Claude hooks."""
     ws_root = Path(workspace).expanduser().resolve() if workspace else WORKSPACE_ROOT
     target_lang = (lang or WORKSPACE_LANG).strip().lower()
     base_home = Path(home_dir).expanduser().resolve() if home_dir else Path.home()
@@ -2779,6 +3507,7 @@ def cmd_setup(
 
     rule_block = _setup_rule_block(ws_root, target_lang)
     mcp_snippet = json.dumps({"mcpServers": {"agent-shared-workspace": mcp_entry}}, ensure_ascii=False, indent=2)
+    hooks_snippet = json.dumps({"hooks": _build_claude_hooks_payload(ws_root)}, ensure_ascii=False, indent=2)
     clients = ["claude", "codex", "cursor", "antigravity", "dsh"] if client == "all" else [client]
 
     if not write:
@@ -2794,6 +3523,9 @@ def cmd_setup(
                 print(f"规则目标文件: {base_home / '.claude' / 'CLAUDE.md'}")
                 print("插件安装（可选）: /plugin marketplace add MAHONGHAO1/agent-shared-workspace")
                 print(rule_block.rstrip())
+                if include_hooks:
+                    print(f"\nHooks 目标文件: {base_home / '.claude' / 'settings.json'}（保留已有 env 等字段）")
+                    print(hooks_snippet)
             elif c == "codex":
                 print(f"规则目标文件: {base_home / '.codex' / 'AGENTS.md'}")
                 print(rule_block.rstrip())
@@ -2818,6 +3550,10 @@ def cmd_setup(
             target = base_home / ".claude" / "CLAUDE.md"
             _, bak = _write_marked_markdown(target, rule_block)
             print(f"[OK] claude -> {target}" + (f" (备份: {bak})" if bak else ""))
+            if include_hooks:
+                settings_path = base_home / ".claude" / "settings.json"
+                h_bak = _write_claude_settings_hooks(settings_path, ws_root)
+                print(f"[OK] claude hooks -> {settings_path}" + (f" (备份: {h_bak})" if h_bak else ""))
         elif c == "codex":
             target = base_home / ".codex" / "AGENTS.md"
             _, bak = _write_marked_markdown(target, rule_block)
@@ -3157,21 +3893,15 @@ def _rank_relevant_exps(exp_entries: list[dict[str, Any]], context_text: str, li
         return []
     if not context_text.strip():
         return exp_entries[:limit]
-    ascii_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_-]{2,}", context_text)}
-    cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", context_text)
-    cjk_grams: set[str] = set()
-    for run in cjk_runs:
-        for i in range(len(run) - 1):
-            cjk_grams.add(run[i : i + 2])
-    query_tokens = ascii_toks | cjk_grams
-
-    scored: list[tuple[int, int, dict[str, Any]]] = []
-    for idx, it in enumerate(exp_entries):
-        hay = f"{it['title']} {' '.join(it['tags'])} {it['body'][:500]}".lower()
-        score = sum(1 for tok in query_tokens if tok in hay)
-        scored.append((score, -idx, it))
-    scored.sort(reverse=True, key=lambda x: (x[0], x[1]))
-    return [item for _sc, _nidx, item in scored[:limit]]
+    ranked = _bm25_rank_entries(
+        exp_entries,
+        query=context_text,
+        synonym_groups=WORKSPACE_SEARCH_SYNONYMS,
+        top=limit,
+    )
+    if ranked:
+        return [hit["entry"] for hit in ranked]
+    return exp_entries[:limit]
 
 
 def _render_brief_markdown(
@@ -3302,6 +4032,9 @@ def main() -> None:
     parser.add_argument(
         "--version", action="version", version=f"agent-workspace {cli_version()}"
     )
+    parser.add_argument(
+        "--workspace", default=None, help="显式指定工作空间根目录（优先级高于当前工作目录）"
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     # --- init ---
@@ -3342,6 +4075,13 @@ def main() -> None:
     exp_up_p.add_argument("exp_id", help="经验编号，如 EXP-146")
     exp_up_p.add_argument("--note", required=True, help="补充内容或验证结论")
     exp_up_p.add_argument("--agent", default="Agent", help="记录主体 Agent")
+
+    # exp recommend
+    exp_rec_p = exp_sub.add_parser("recommend", help="基于项目上下文或自然语言描述智能推荐最相关 EXP")
+    exp_rec_p.add_argument("--project", default=None, help="目标项目编号或名称（如 131 或 P131）")
+    exp_rec_p.add_argument("--query", default="", help="补充自然语言描述或排障症状")
+    exp_rec_p.add_argument("--top", type=int, default=5, help="返回前 N 条推荐（默认 5）")
+    exp_rec_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
 
     # --- inbox ---
     inbox_parser = subparsers.add_parser("inbox", help="两阶段记忆收件箱（暂存、巡检与提升）")
@@ -3426,8 +4166,9 @@ def main() -> None:
     setup_p.add_argument("--command", dest="command_mode", choices=["auto", "uvx", "pip"], default="auto", help="MCP 启动方式")
     setup_p.add_argument("--write", action="store_true", help="显式写入配置文件（带 .bak 备份与幂等标记块）")
     setup_p.add_argument("--home-dir", default=None, help="覆盖基准用户目录（默认 Path.home()）")
+    setup_p.add_argument("--hooks", action="store_true", help="为 Claude Code 合并 SessionStart/Stop 自动冷启动与收尾提醒 hooks")
 
-    # --- brief, digest, status, guard, doctor & commit ---
+    # --- brief, digest, status, guard, doctor, hook, check-staged & commit ---
     brief_p = subparsers.add_parser("brief", help="生成面向 Agent 的脱敏冷启动上下文包（严格排除个人隐私档案）")
     brief_p.add_argument("--project", default=None, help="目标项目编号或名称")
     brief_p.add_argument("--budget", type=int, default=3000, help="最大输出字符预算（默认 3000）")
@@ -3441,14 +4182,29 @@ def main() -> None:
     status_p = subparsers.add_parser("status", help="查看活跃项目与工作区状态")
     status_p.add_argument("--guard", action="store_true", help="若有未提交改动则打印警告并返回退出码 1")
     status_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
-    subparsers.add_parser("guard", help="巡检工作树是否干净（有未提交改动则返回退出码 1）")
+    guard_p = subparsers.add_parser("guard", help="巡检工作树是否干净（有未提交改动则返回退出码 1）")
+    guard_p.add_argument("--warn-only", action="store_true", help="仅打印温和提醒并始终返回退出码 0（适用于 Stop hook）")
     doctor_p = subparsers.add_parser("doctor", help="只读全面体检：配置、EXP 一致性、收件箱积压、项目编号与 Git 守卫")
     doctor_p.add_argument("--strict", action="store_true", help="若存在任何 warning 也返回退出码 1")
     doctor_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
+
+    hook_parser = subparsers.add_parser("hook", help="管理工作区本机 Git pre-commit 红线守卫")
+    hook_sub = hook_parser.add_subparsers(dest="hook_command")
+    hook_install_p = hook_sub.add_parser("install", help="安装受管 .git/hooks/pre-commit 红线守卫")
+    hook_install_p.add_argument("--force", action="store_true", help="覆盖已存在的非受管自定义 pre-commit hook")
+    hook_sub.add_parser("uninstall", help="卸载受管的 .git/hooks/pre-commit 守卫")
+    hook_status_p = hook_sub.add_parser("status", help="检查 pre-commit hook 安装与托管状态")
+    hook_status_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
+
+    check_staged_p = subparsers.add_parser("check-staged", help="只读检查 Git 暂存区红线（EXP 损坏 / 标签违规 / 明文凭证）")
+    check_staged_p.add_argument("--json", dest="json_output", action="store_true", help="输出结构化 JSON")
+
     commit_p = subparsers.add_parser("commit", help="提交工作区全局文档与项目变更到本地 Git")
     commit_p.add_argument("-m", "--message", required=True, help="提交日志")
 
     args = parser.parse_args()
+    if args.workspace:
+        _configure_workspace_globals(Path(args.workspace))
 
     try:
         if args.command == "init":
@@ -3477,6 +4233,13 @@ def main() -> None:
                 )
             elif args.exp_command == "update":
                 cmd_exp_update(args.exp_id, args.note, args.agent)
+            elif args.exp_command == "recommend":
+                cmd_exp_recommend(
+                    proj_key=args.project,
+                    query=args.query,
+                    top=args.top,
+                    json_output=args.json_output,
+                )
             else:
                 exp_parser.print_help()
         elif args.command == "inbox":
@@ -3538,6 +4301,7 @@ def main() -> None:
                 command_mode=args.command_mode,
                 write=args.write,
                 home_dir=args.home_dir,
+                include_hooks=args.hooks,
             )
         elif args.command == "handoff":
             cmd_handoff_record(
@@ -3551,9 +4315,20 @@ def main() -> None:
         elif args.command == "status":
             cmd_status(guard=args.guard, json_output=args.json_output)
         elif args.command == "guard":
-            cmd_guard()
+            cmd_guard(warn_only=args.warn_only)
         elif args.command == "doctor":
             cmd_doctor(strict=args.strict, json_output=args.json_output)
+        elif args.command == "hook":
+            if args.hook_command in ("install", "uninstall", "status"):
+                cmd_hook(
+                    args.hook_command,
+                    force=getattr(args, "force", False),
+                    json_output=getattr(args, "json_output", False),
+                )
+            else:
+                hook_parser.print_help()
+        elif args.command == "check-staged":
+            cmd_check_staged(json_output=args.json_output)
         elif args.command == "commit":
             cmd_commit(args.message)
         else:

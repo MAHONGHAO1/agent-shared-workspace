@@ -210,7 +210,13 @@ class McpAndPackagingTest(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 16,
                         "method": "tools/call",
-                        "params": {"name": "workspace_setup", "arguments": {"client": "cursor", "lang": "en"}},
+                        "params": {"name": "workspace_setup", "arguments": {"client": "claude", "lang": "en", "include_hooks": True}},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 26,
+                        "method": "tools/call",
+                        "params": {"name": "exp_recommend", "arguments": {"query": "stdio stdout", "top": 3, "json_output": True}},
                     },
                     {
                         "jsonrpc": "2.0",
@@ -236,10 +242,10 @@ class McpAndPackagingTest(unittest.TestCase):
             )
 
             by_id = {r["id"]: r for r in responses}
-            self.assertEqual(set(by_id.keys()), set(range(1, 26)))
+            self.assertEqual(set(by_id.keys()), set(range(1, 27)))
 
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-shared-workspace")
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.3.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.0")
             self.assertIn("resources", by_id[1]["result"]["capabilities"])
             self.assertIn("prompts", by_id[1]["result"]["capabilities"])
             tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
@@ -253,6 +259,7 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertIn("workspace_setup", tool_names)
             self.assertIn("workspace_brief", tool_names)
             self.assertIn("workspace_digest", tool_names)
+            self.assertIn("exp_recommend", tool_names)
             self.assertIn("workspace_doctor", tool_names)
             self.assertIn("handoff_record", tool_names)
             self.assertIn("workspace_guard", tool_names)
@@ -287,6 +294,11 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertFalse(by_id[15]["result"]["isError"])
             self.assertFalse(by_id[16]["result"]["isError"])
             self.assertIn("agent-shared-workspace", by_id[16]["result"]["content"][0]["text"])
+            self.assertIn("SessionStart", by_id[16]["result"]["content"][0]["text"])
+            self.assertFalse(by_id[26]["result"]["isError"])
+            rec_payload = json.loads(by_id[26]["result"]["content"][0]["text"])
+            self.assertEqual(rec_payload["command"], "exp recommend")
+            self.assertGreaterEqual(rec_payload["count"], 1)
             # Stage 1 Dual View & MCP Resources/Prompts
             self.assertFalse(by_id[17]["result"]["isError"])
             brief_payload = json.loads(by_id[17]["result"]["content"][0]["text"])
@@ -455,7 +467,7 @@ class McpAndPackagingTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
         reply = json.loads(proc.stdout.decode("utf-8").strip())
-        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.3.0")
+        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.4.0")
 
     def test_bundled_copies_are_in_sync(self) -> None:
         canonical_tool = (ROOT / "src" / "workspace_tool.py").read_bytes()
