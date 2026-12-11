@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Single Source, Dual View (`brief` & `digest`)**:
+  - `agent-workspace brief [--project ID] [--budget 3000] [--json]` (and MCP `workspace_brief`): one-hop, budget-trimmed, privacy-safe cold-start packet for Agents (strictly excludes private personal profile files).
+  - `agent-workspace digest [--write] [--days 7] [--json]` (and MCP `workspace_digest`): generates a topic-grouped human-readable overview (`工作空间可读总览.md` / `WORKSPACE_OVERVIEW.md`).
+- **Unified `--json` output & MCP Resources/Prompts**: Added `schema_version: 1` `--json` structured output across 9 read commands (`status`, `doctor`, `brief`, `digest`, `exp search`, `exp search --list-tags`, `exp get`, `inbox list`, `project list`, `project audit`, plus new `exp recommend` / `check-staged` / `hook status`), and exposed `workspace://brief`, `workspace://digest`, `workspace://board`, `workspace://preferences`, `workspace://exp/{exp_id}`, plus `start-project`, `handoff-check`, and `weekly-governance` prompts in `mcp_server`.
+- **`project new` index sync**: Automatically updates `files.index` (`工作空间项目索引.md` when configured and present) under `.workspace.lock` with current date, highest project ID, project count, and `最近新增` entry.
+- **Git `pre-commit` red-line guard (`hook` & `check-staged`)**: Added `agent-workspace hook install|uninstall|status` and read-only lock-free `check-staged [--json]`, blocking only EXP index/body corruption, `ascii-lower` tag violations on staged additions, and accidental secret/token leaks (without blocking historical warnings).
+- **Claude Code SessionStart/Stop hook onboarding (`setup --hooks`)**: Preview or safely merge non-blocking `SessionStart` (`brief --budget 1800`) and `Stop` (`guard --warn-only`) hooks into `.claude/settings.json` with `.bak` backup while preserving existing `env` and other keys. Also added top-level `--workspace` override and `guard --warn-only`.
+- **Zero-cache in-memory BM25 + bilingual synonyms + `exp recommend`**: Pure-stdlib BM25 ranker (`k1=1.5, b=0.75`) with ASCII + CJK 2-gram tokenization, bidirectional CN/EN synonym expansion (`DEFAULT_SYNONYM_GROUPS` + `search.synonyms` in `workspace.config.json`), upgraded `exp search`, new `exp recommend` + MCP `exp_recommend`, and BM25-powered `brief` recall.
+
+### Improved
+- **Cleaner human index tables (`exp add`)**: Strips `#tag` tails from human titles while storing normalized `#tag` metadata cleanly inside the body (`- 标签：` / `- Tags:`).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

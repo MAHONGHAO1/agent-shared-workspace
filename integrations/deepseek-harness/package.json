@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-shared-workspace",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepSeek Harness Skill bundle for Agent Shared Workspace: plain-text multi-agent memory hub (Markdown SSOT + cross-process locked CLI + Git).",
   "license": "MIT",
   "author": "MAHONGHAO1",

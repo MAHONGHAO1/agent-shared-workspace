@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-shared-workspace"
-version = "0.3.0"
+version = "0.4.0"
 description = "Plain-text shared memory hub for multiple coding agents: Markdown SSOT + concurrency-safe CLI + zero-dependency MCP server."
 readme = "README.en.md"
 license = "MIT"

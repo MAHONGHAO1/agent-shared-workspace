@@ -210,17 +210,44 @@ class McpAndPackagingTest(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 16,
                         "method": "tools/call",
-                        "params": {"name": "workspace_setup", "arguments": {"client": "cursor", "lang": "en"}},
+                        "params": {"name": "workspace_setup", "arguments": {"client": "claude", "lang": "en", "include_hooks": True}},
                     },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 26,
+                        "method": "tools/call",
+                        "params": {"name": "exp_recommend", "arguments": {"query": "stdio stdout", "top": 3, "json_output": True}},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 17,
+                        "method": "tools/call",
+                        "params": {"name": "workspace_brief", "arguments": {"json_output": True, "budget": 1500}},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 18,
+                        "method": "tools/call",
+                        "params": {"name": "workspace_digest", "arguments": {"write": False, "json_output": True}},
+                    },
+                    {"jsonrpc": "2.0", "id": 19, "method": "resources/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 20, "method": "resources/templates/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 21, "method": "resources/read", "params": {"uri": "workspace://brief"}},
+                    {"jsonrpc": "2.0", "id": 22, "method": "resources/read", "params": {"uri": "workspace://exp/EXP-001"}},
+                    {"jsonrpc": "2.0", "id": 23, "method": "resources/read", "params": {"uri": "workspace://unknown"}},
+                    {"jsonrpc": "2.0", "id": 24, "method": "prompts/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 25, "method": "prompts/get", "params": {"name": "handoff-check", "arguments": {"project": "001"}}},
                 ],
                 ws,
             )
 
             by_id = {r["id"]: r for r in responses}
-            self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+            self.assertEqual(set(by_id.keys()), set(range(1, 27)))
 
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-shared-workspace")
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.3.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.0")
+            self.assertIn("resources", by_id[1]["result"]["capabilities"])
+            self.assertIn("prompts", by_id[1]["result"]["capabilities"])
             tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
             self.assertIn("exp_add", tool_names)
             self.assertIn("inbox_add", tool_names)
@@ -230,6 +257,9 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertIn("inbox_archive", tool_names)
             self.assertIn("project_audit", tool_names)
             self.assertIn("workspace_setup", tool_names)
+            self.assertIn("workspace_brief", tool_names)
+            self.assertIn("workspace_digest", tool_names)
+            self.assertIn("exp_recommend", tool_names)
             self.assertIn("workspace_doctor", tool_names)
             self.assertIn("handoff_record", tool_names)
             self.assertIn("workspace_guard", tool_names)
@@ -264,6 +294,28 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertFalse(by_id[15]["result"]["isError"])
             self.assertFalse(by_id[16]["result"]["isError"])
             self.assertIn("agent-shared-workspace", by_id[16]["result"]["content"][0]["text"])
+            self.assertIn("SessionStart", by_id[16]["result"]["content"][0]["text"])
+            self.assertFalse(by_id[26]["result"]["isError"])
+            rec_payload = json.loads(by_id[26]["result"]["content"][0]["text"])
+            self.assertEqual(rec_payload["command"], "exp recommend")
+            self.assertGreaterEqual(rec_payload["count"], 1)
+            # Stage 1 Dual View & MCP Resources/Prompts
+            self.assertFalse(by_id[17]["result"]["isError"])
+            brief_payload = json.loads(by_id[17]["result"]["content"][0]["text"])
+            self.assertEqual(brief_payload["command"], "brief")
+            self.assertFalse(by_id[18]["result"]["isError"])
+            digest_payload = json.loads(by_id[18]["result"]["content"][0]["text"])
+            self.assertEqual(digest_payload["command"], "digest")
+            res_uris = {r["uri"] for r in by_id[19]["result"]["resources"]}
+            self.assertIn("workspace://brief", res_uris)
+            self.assertIn("workspace://digest", res_uris)
+            self.assertEqual(by_id[20]["result"]["resourceTemplates"][0]["uriTemplate"], "workspace://exp/{exp_id}")
+            self.assertIn("Agent Workspace Cold-Start Brief", by_id[21]["result"]["contents"][0]["text"])
+            self.assertIn("EXP-001", by_id[22]["result"]["contents"][0]["text"])
+            self.assertEqual(by_id[23]["error"]["code"], -32602)
+            prompt_names = {p["name"] for p in by_id[24]["result"]["prompts"]}
+            self.assertIn("handoff-check", prompt_names)
+            self.assertIn("handoff_record", by_id[25]["result"]["messages"][0]["content"]["text"])
 
     def test_mcp_utf8_chinese_content_length_framing_and_arg_edge_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,7 +467,7 @@ class McpAndPackagingTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
         reply = json.loads(proc.stdout.decode("utf-8").strip())
-        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.3.0")
+        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.4.0")
 
     def test_bundled_copies_are_in_sync(self) -> None:
         canonical_tool = (ROOT / "src" / "workspace_tool.py").read_bytes()

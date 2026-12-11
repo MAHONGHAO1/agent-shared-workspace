@@ -47,6 +47,33 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "guard": {"type": "boolean", "default": False, "description": "Return an error status if uncommitted changes exist."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "workspace_brief",
+        "description": "Agent View: return a single-hop, budget-trimmed, privacy-safe cold-start brief.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Optional target project number or name."},
+                "budget": {"type": "integer", "default": 3000, "description": "Maximum character budget (minimum 400)."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "workspace_digest",
+        "description": "Human View: generate a topic-grouped readable workspace overview (read-only preview or write).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "write": {"type": "boolean", "default": False, "description": "Write 工作空间可读总览.md / WORKSPACE_OVERVIEW.md when true."},
+                "days": {"type": "integer", "default": 7, "description": "Recent highlight window in days."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -70,6 +97,7 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string", "default": "", "description": "Keyword to match in index or entry body."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tag filters (AND match)."},
                 "list_tags": {"type": "boolean", "default": False, "description": "When true, list all tags with counts."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -82,6 +110,21 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["exp_id"],
             "properties": {
                 "exp_id": {"type": "string", "description": "Experience ID such as EXP-001 or 001."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
+                "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
+            },
+        },
+    },
+    {
+        "name": "exp_recommend",
+        "description": "Recommend top relevant EXP entries using zero-cache in-memory BM25 + bilingual synonyms for a project and/or query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Optional project ID (e.g. 131) or name substring."},
+                "query": {"type": "string", "default": "", "description": "Optional symptom or task description."},
+                "top": {"type": "integer", "default": 5, "description": "Number of top recommendations to return."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -152,6 +195,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "all",
                     "description": "Filter by candidate status.",
                 },
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -216,6 +260,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "strict": {"type": "boolean", "default": False, "description": "Fail with isError=true if any warning is found."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -226,6 +271,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -266,6 +312,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string", "description": "Optional project number or name; omit for workspace overview."},
                 "top": {"type": "integer", "default": 10, "description": "Number of largest projects or files to show."},
                 "min_dup_mb": {"type": "number", "default": 5.0, "description": "Minimum file size in MB for SHA-256 duplicate check."},
+                "json_output": {"type": "boolean", "default": False, "description": "Emit structured JSON output."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -283,6 +330,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Target client to preview snippets for.",
                 },
                 "lang": {"type": "string", "enum": ["zh", "en"], "description": "Snippet language override."},
+                "include_hooks": {"type": "boolean", "default": False, "description": "Include Claude Code SessionStart/Stop hook preview."},
                 "workspace_root": {"type": "string", "description": "Optional override for AGENT_WORKSPACE_ROOT."},
             },
         },
@@ -380,6 +428,35 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         cmd = ["status"]
         if _opt_bool(args, "guard", False):
             cmd.append("--guard")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
+
+    if tool_name == "workspace_brief":
+        cmd = ["brief"]
+        proj = _opt_str(args, "project", "").strip()
+        if proj:
+            cmd.append(f"--project={proj}")
+        budget_val = args.get("budget")
+        if budget_val is not None:
+            if isinstance(budget_val, bool) or not isinstance(budget_val, int):
+                raise ArgumentValidationError("Argument 'budget' must be an integer")
+            cmd.append(f"--budget={budget_val}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
+
+    if tool_name == "workspace_digest":
+        cmd = ["digest"]
+        if _opt_bool(args, "write", False):
+            cmd.append("--write")
+        days_val = args.get("days")
+        if days_val is not None:
+            if isinstance(days_val, bool) or not isinstance(days_val, int):
+                raise ArgumentValidationError("Argument 'days' must be an integer")
+            cmd.append(f"--days={days_val}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
         return cmd
 
     if tool_name == "workspace_guard":
@@ -387,19 +464,47 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
 
     if tool_name == "exp_search":
         if _opt_bool(args, "list_tags", False):
-            return ["exp", "search", "--list-tags"]
+            cmd = ["exp", "search", "--list-tags"]
+            if _opt_bool(args, "json_output", False):
+                cmd.append("--json")
+            return cmd
         query = _opt_str(args, "query", "").strip()
         tags = _coerce_tags(args.get("tags"))
         cmd = ["exp", "search"]
         for tag in tags:
             cmd.append(f"--tag={tag}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
         if query:
             cmd.extend(["--", query])
         return cmd
 
     if tool_name == "exp_get":
         exp_id = _req_str(args, "exp_id")
-        return ["exp", "get", "--", exp_id]
+        cmd = ["exp", "get"]
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        cmd.extend(["--", exp_id])
+        return cmd
+
+    if tool_name == "exp_recommend":
+        proj = _opt_str(args, "project", "").strip()
+        query = _opt_str(args, "query", "").strip()
+        if not proj and not query:
+            raise ArgumentValidationError("Must provide at least one of 'project' or 'query'")
+        cmd = ["exp", "recommend"]
+        if proj:
+            cmd.append(f"--project={proj}")
+        if query:
+            cmd.append(f"--query={query}")
+        top_val = args.get("top")
+        if top_val is not None:
+            if isinstance(top_val, bool) or not isinstance(top_val, int):
+                raise ArgumentValidationError("Argument 'top' must be an integer")
+            cmd.append(f"--top={top_val}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
 
     if tool_name == "exp_add":
         title = _req_str(args, "title")
@@ -436,7 +541,10 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         status = _opt_str(args, "status", "").strip().lower() or "all"
         if status not in ("pending", "promoted", "dismissed", "closed", "all"):
             raise ArgumentValidationError(f"Invalid 'status': {status!r}")
-        return ["inbox", "list", f"--status={status}"]
+        cmd = ["inbox", "list", f"--status={status}"]
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
 
     if tool_name == "inbox_promote":
         raw_ids = args.get("inbox_ids")
@@ -481,10 +589,15 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
         cmd = ["doctor"]
         if _opt_bool(args, "strict", False):
             cmd.append("--strict")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
         return cmd
 
     if tool_name == "project_list":
-        return ["project", "list"]
+        cmd = ["project", "list"]
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
+        return cmd
 
     if tool_name == "project_new":
         name = _req_str(args, "name")
@@ -513,6 +626,8 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
             if isinstance(min_dup_val, bool) or not isinstance(min_dup_val, (int, float)):
                 raise ArgumentValidationError("Argument 'min_dup_mb' must be a number")
             cmd.append(f"--min-dup-mb={min_dup_val}")
+        if _opt_bool(args, "json_output", False):
+            cmd.append("--json")
         proj = _opt_str(args, "project", "").strip()
         if proj:
             cmd.extend(["--", proj])
@@ -528,6 +643,8 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
             if lang not in ("zh", "en"):
                 raise ArgumentValidationError(f"Invalid 'lang': {lang!r} (expected 'zh' or 'en')")
             cmd.append(f"--lang={lang}")
+        if _opt_bool(args, "include_hooks", False):
+            cmd.append("--hooks")
         return cmd
 
     if tool_name == "handoff_record":
@@ -557,18 +674,78 @@ def _build_cli_args(tool_name: str, args: dict[str, Any]) -> list[str]:
     raise KeyError(f"Unknown tool: {tool_name}")
 
 
-def _invoke_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
-    try:
-        ws_override = _opt_str(arguments, "workspace_root", "").strip()
-        cli_args = _build_cli_args(tool_name, arguments)
-    except (KeyError, ArgumentValidationError) as exc:
-        return f"Invalid arguments for {tool_name}: {exc}", True
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "workspace://brief",
+        "name": "Workspace Cold-Start Brief",
+        "description": "Layered, privacy-safe cold-start summary for Agents (excludes private profile files).",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "workspace://digest",
+        "name": "Human-Readable Workspace Overview",
+        "description": "Topic-grouped pitfall map, active projects, and recent workspace highlights.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "workspace://board",
+        "name": "Global Project Board",
+        "description": "Registered projects table and status pointers.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "workspace://preferences",
+        "name": "Work Preferences (Privacy-Safe)",
+        "description": "Stable user workflow preferences (never includes personal background files).",
+        "mimeType": "text/markdown",
+    },
+]
 
+RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "workspace://exp/{exp_id}",
+        "name": "Experience Entry Detail",
+        "description": "Read index row and body/sunk content for a specific EXP-XXX entry.",
+        "mimeType": "text/markdown",
+    }
+]
+
+PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "start-project",
+        "description": "Standard workflow to cold-start and initialize a new project in the shared workspace.",
+        "arguments": [
+            {
+                "name": "project_name",
+                "description": "Optional short name for the new project.",
+                "required": False,
+            }
+        ],
+    },
+    {
+        "name": "handoff-check",
+        "description": "End-of-phase checklist to record a project handoff and verify Git cleanliness.",
+        "arguments": [
+            {
+                "name": "project",
+                "description": "Target project ID (e.g. 001) or name.",
+                "required": True,
+            }
+        ],
+    },
+    {
+        "name": "weekly-governance",
+        "description": "Routine governance checklist: doctor audit, inbox triage/archive, and digest refresh.",
+        "arguments": [],
+    },
+]
+
+
+def _run_cli_raw(cli_args: list[str], ws_override: str = "") -> tuple[str, bool]:
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     if ws_override:
         env["AGENT_WORKSPACE_ROOT"] = ws_override
 
-    # Ensure package root is importable when executed directly from source tree.
     pkg_parent = str(Path(__file__).resolve().parents[1])
     existing_pp = env.get("PYTHONPATH", "")
     if pkg_parent not in existing_pp.split(os.pathsep):
@@ -585,14 +762,108 @@ def _invoke_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
             timeout=60,
         )
     except subprocess.TimeoutExpired as exc:
-        return f"Tool '{tool_name}' timed out after {exc.timeout}s.", True
+        return f"CLI command timed out after {exc.timeout}s.", True
     except OSError as exc:
-        return f"Failed to execute tool '{tool_name}': {exc}", True
+        return f"Failed to execute CLI: {exc}", True
 
     combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part).strip()
     if not combined:
         combined = "(no output)"
     return combined, proc.returncode != 0
+
+
+def _invoke_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+    try:
+        ws_override = _opt_str(arguments, "workspace_root", "").strip()
+        cli_args = _build_cli_args(tool_name, arguments)
+    except (KeyError, ArgumentValidationError) as exc:
+        return f"Invalid arguments for {tool_name}: {exc}", True
+
+    return _run_cli_raw(cli_args, ws_override=ws_override)
+
+
+def _read_resource(uri: str) -> tuple[str, str]:
+    from . import cli as cli_mod
+
+    ws_root = cli_mod.resolve_workspace_root()
+    lang, files, _proj = cli_mod.load_workspace_config(ws_root)
+
+    if uri == "workspace://brief":
+        text, is_err = _run_cli_raw(["brief"], ws_override=str(ws_root))
+        if is_err:
+            raise ArgumentValidationError(text)
+        return text, "text/markdown"
+
+    if uri == "workspace://digest":
+        text, is_err = _run_cli_raw(["digest"], ws_override=str(ws_root))
+        if is_err:
+            raise ArgumentValidationError(text)
+        return text, "text/markdown"
+
+    if uri == "workspace://board":
+        board_path = ws_root / files["board"]
+        if not board_path.is_file():
+            raise ArgumentValidationError(f"Board file not found: {board_path}")
+        return board_path.read_text(encoding="utf-8"), "text/markdown"
+
+    if uri == "workspace://preferences":
+        board_path = ws_root / files["board"]
+        pref_path = cli_mod._resolve_preferences_path(ws_root, lang, files, board_path)
+        if pref_path.name in cli_mod.PRIVACY_EXCLUDED_FILENAMES:
+            raise ArgumentValidationError("Access denied: private personal profile cannot be read as workspace preferences.")
+        if not pref_path.is_file():
+            return "# Work Preferences\n\n(No preferences file found yet.)\n", "text/markdown"
+        return pref_path.read_text(encoding="utf-8"), "text/markdown"
+
+    if uri.startswith("workspace://exp/"):
+        exp_id = uri[len("workspace://exp/") :].strip()
+        if not exp_id:
+            raise ArgumentValidationError("Missing EXP ID in resource URI")
+        text, is_err = _run_cli_raw(["exp", "get", "--", exp_id], ws_override=str(ws_root))
+        if is_err:
+            raise ArgumentValidationError(text)
+        return text, "text/markdown"
+
+    raise ArgumentValidationError(f"Unknown resource URI: {uri}")
+
+
+def _get_prompt(name: str, arguments: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    if name == "start-project":
+        pname = _opt_str(arguments, "project_name", "").strip() or "<project-name>"
+        text = (
+            f"1. Read `workspace://brief` (or call `workspace_brief`) to inspect current workspace status and work preferences.\n"
+            f"2. Run `exp_search` for keywords relevant to `{pname}` before designing or installing dependencies.\n"
+            f"3. Create the project cleanly with `project_new(name={pname!r})` instead of manual mkdir.\n"
+            f"4. Fill in the project spec (goal, inputs, deliverables, explicit non-goals) before editing code."
+        )
+        return "Cold-start and initialize a new shared-workspace project.", [
+            {"role": "user", "content": {"type": "text", "text": text}}
+        ]
+
+    if name == "handoff-check":
+        proj = _req_str(arguments, "project")
+        text = (
+            f"1. Call `handoff_record` for project `{proj}` with concrete `done`, `evidence`, and `todo`.\n"
+            f"2. If any new cross-project lesson or pitfall surfaced, stage it via `inbox_add`.\n"
+            f"3. Refresh human overview with `workspace_digest(write=True)` if significant updates landed.\n"
+            f"4. Run `workspace_guard` and `workspace_commit` so no dirty workspace state remains."
+        )
+        return f"End-of-phase handoff and commit checklist for project {proj}.", [
+            {"role": "user", "content": {"type": "text", "text": text}}
+        ]
+
+    if name == "weekly-governance":
+        text = (
+            "1. Call `workspace_doctor(json_output=True)` and inspect warnings/errors.\n"
+            "2. Call `inbox_list(status='pending')`; present candidates to the user for confirmation.\n"
+            "3. Promote confirmed items via `inbox_promote` (with `--sink` or `--merge-into` when appropriate), dismiss low-value items, and tidy via `inbox_archive`.\n"
+            "4. Refresh the human overview with `workspace_digest(write=True)` and commit via `workspace_commit`."
+        )
+        return "Weekly memory inbox triage, health check, and overview refresh workflow.", [
+            {"role": "user", "content": {"type": "text", "text": text}}
+        ]
+
+    raise ArgumentValidationError(f"Unknown prompt: {name}")
 
 
 def handle_request(request: Any) -> dict[str, Any] | None:
@@ -640,7 +911,7 @@ def handle_request(request: Any) -> dict[str, Any] | None:
             "id": req_id,
             "result": {
                 "protocolVersion": client_ver,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": {
                     "name": "agent-shared-workspace",
                     "version": __version__,
@@ -653,6 +924,70 @@ def handle_request(request: Any) -> dict[str, Any] | None:
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": RESOURCE_TEMPLATES}}
+
+    if method == "resources/read":
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'uri' must be a non-empty string"},
+            }
+        try:
+            text, mime_type = _read_resource(uri.strip())
+        except ArgumentValidationError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"contents": [{"uri": uri.strip(), "mimeType": mime_type, "text": text}]},
+        }
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS}}
+
+    if method == "prompts/get":
+        prompt_name = params.get("name")
+        if not isinstance(prompt_name, str) or not prompt_name.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"},
+            }
+        raw_p_args = params.get("arguments")
+        if raw_p_args is None:
+            p_args: dict[str, Any] = {}
+        elif isinstance(raw_p_args, dict):
+            p_args = raw_p_args
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
+            }
+        try:
+            desc, messages = _get_prompt(prompt_name.strip(), p_args)
+        except ArgumentValidationError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"description": desc, "messages": messages},
+        }
 
     if method == "tools/call":
         tool_name = params.get("name")
