@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import errno
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,7 +32,7 @@ else:
 DEFAULT_WORKSPACE_ROOT: Path | None = None
 
 # Keep this in sync with pyproject.toml; tests/test_cli_copies.py checks it.
-CLI_VERSION = "0.2.1"
+CLI_VERSION = "0.3.0"
 
 
 def cli_version() -> str:
@@ -70,10 +72,17 @@ DEFAULT_PROJECT_CFG = {
     "sink_relpath": "docs/踩坑与复用经验.md",
 }
 
+DEFAULT_GOVERNANCE_CFG = {
+    "tag_policy": "normalize",
+    "log_warn_kb": 80,
+    "inbox_archive_warn_count": 10,
+}
+
 CONFIG_FILENAME = "workspace.config.json"
 LOCK_FILENAME = ".workspace.lock"
 PROJECT_DIR_RE = re.compile(r"^Project_?(\d+)_(.+)$")
 _INVALID_PROJ_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+ASCII_LOWER_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 def _warn_stderr(msg: str) -> None:
@@ -107,7 +116,7 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
             defaults = DEFAULT_FILES_EN if lang == "en" else DEFAULT_FILES_ZH
             files = dict(defaults)
             if isinstance(data.get("files"), dict):
-                for key in ("agents", "board", "log", "sop", "inbox", "index"):
+                for key in ("agents", "board", "log", "sop", "inbox", "inbox_archive", "index"):
                     val = data["files"].get(key)
                     if isinstance(val, str) and val.strip():
                         files[key] = val.strip()
@@ -134,10 +143,54 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
     return "zh", dict(DEFAULT_FILES_ZH), dict(DEFAULT_PROJECT_CFG)
 
 
+def load_governance_config(root: Path) -> dict[str, Any]:
+    """Load optional governance thresholds and tag_policy from workspace.config.json."""
+    cfg = dict(DEFAULT_GOVERNANCE_CFG)
+    cfg_path = root / CONFIG_FILENAME
+    if not cfg_path.is_file():
+        return cfg
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return cfg
+        gov = data.get("governance") if isinstance(data.get("governance"), dict) else {}
+        tag_policy = gov.get("tag_policy", data.get("tag_policy", cfg["tag_policy"]))
+        if isinstance(tag_policy, str) and tag_policy.strip():
+            cfg["tag_policy"] = tag_policy.strip().lower()
+        for num_key in ("log_warn_kb", "inbox_archive_warn_count"):
+            raw_val = gov.get(num_key, cfg[num_key])
+            try:
+                cfg[num_key] = max(1, int(raw_val))
+            except (TypeError, ValueError):
+                pass
+    except (OSError, json.JSONDecodeError):
+        pass
+    return cfg
+
+
+def _resolve_inbox_archive_path(root: Path, lang: str, files: dict[str, str], inbox_path: Path) -> Path:
+    custom = files.get("inbox_archive", "").strip()
+    if custom:
+        return root / custom
+    if lang == "en":
+        return inbox_path.with_name("INBOX_ARCHIVE.md")
+    return inbox_path.with_name(f"{inbox_path.stem}_归档{inbox_path.suffix}")
+
+
 WORKSPACE_ROOT = resolve_workspace_root()
 WORKSPACE_LANG, WORKSPACE_FILES, WORKSPACE_PROJECT = load_workspace_config(WORKSPACE_ROOT)
+WORKSPACE_GOVERNANCE = load_governance_config(WORKSPACE_ROOT)
+WORKSPACE_TAG_POLICY = str(WORKSPACE_GOVERNANCE["tag_policy"])
+WORKSPACE_LOG_WARN_KB = int(WORKSPACE_GOVERNANCE["log_warn_kb"])
+WORKSPACE_INBOX_ARCHIVE_WARN = int(WORKSPACE_GOVERNANCE["inbox_archive_warn_count"])
 GLOBAL_LOG = WORKSPACE_ROOT / WORKSPACE_FILES["log"]
 GLOBAL_BOARD = WORKSPACE_ROOT / WORKSPACE_FILES["board"]
+SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
+AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
+GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
+GLOBAL_INBOX_ARCHIVE = _resolve_inbox_archive_path(WORKSPACE_ROOT, WORKSPACE_LANG, WORKSPACE_FILES, GLOBAL_INBOX)
+GLOBAL_INDEX = (WORKSPACE_ROOT / WORKSPACE_FILES["index"]) if WORKSPACE_FILES.get("index") else None
+LOCK_FILE = WORKSPACE_ROOT / LOCK_FILENAME
 SOP_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["sop"]
 AGENTS_FILE = WORKSPACE_ROOT / WORKSPACE_FILES["agents"]
 GLOBAL_INBOX = WORKSPACE_ROOT / WORKSPACE_FILES["inbox"]
@@ -375,7 +428,7 @@ def find_project_dir(proj_key: str) -> Path | None:
 
 
 def parse_tags(raw_tags: list[str] | None) -> list[str]:
-    """Normalize tags from repeated --tag flags or comma/space-separated values."""
+    """Normalize tags from repeated --tag flags or comma/space-separated values into lowercase tokens."""
     if not raw_tags:
         return []
     result: list[str] = []
@@ -388,8 +441,25 @@ def parse_tags(raw_tags: list[str] | None) -> list[str]:
             key = clean.lower()
             if key not in seen:
                 seen.add(key)
-                result.append(clean)
+                result.append(key)
     return result
+
+
+def validate_tags(tags: list[str], policy: str | None = None) -> list[str]:
+    """Validate tags against tag_policy ('normalize' warns on non-ASCII; 'ascii-lower' rejects)."""
+    active_policy = (policy or WORKSPACE_TAG_POLICY).strip().lower()
+    bad = [t for t in tags if not ASCII_LOWER_TAG_RE.match(t)]
+    if not bad:
+        return tags
+    bad_str = ", ".join(f"#{t}" for t in bad)
+    if active_policy == "ascii-lower":
+        _warn_stderr(
+            f"错误: tag_policy=ascii-lower 模式下禁止非小写英文标签 ({bad_str})；"
+            "请改用全小写英文/数字/连字符标签（如 #remotion, #short-video）。"
+        )
+        sys.exit(1)
+    _warn_stderr(f"[TAG WARN] 建议使用全小写英文标签以利跨端检索，发现非常规标签: {bad_str}")
+    return tags
 
 
 def extract_hashtags(text: str) -> list[str]:
@@ -839,7 +909,7 @@ def cmd_exp_add(
         print(f"错误: 找不到 {GLOBAL_LOG}", file=sys.stderr)
         sys.exit(1)
 
-    tags = parse_tags(raw_tags)
+    tags = validate_tags(parse_tags(raw_tags))
     tag_str = " ".join(f"#{t}" for t in tags)
     display_title = sanitize_table_cell(title)
     if not display_title:
@@ -847,8 +917,16 @@ def cmd_exp_add(
         sys.exit(1)
 
     if tags:
-        existing_tags = {t.lower() for t in extract_hashtags(display_title)}
-        missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_tags]
+        existing_lower = {t.lower() for t in extract_hashtags(display_title)}
+        for t in tags:
+            if t.lower() in existing_lower:
+                display_title = re.sub(
+                    rf"(^|[\s（(\[|，,])#{re.escape(t)}(?=$|[\s|,，。）\]])",
+                    lambda m, lt=t: f"{m.group(1)}#{lt}",
+                    display_title,
+                    flags=re.IGNORECASE,
+                )
+        missing_tags = [f"#{t}" for t in tags if t.lower() not in existing_lower]
         if missing_tags:
             display_title = f"{display_title} {' '.join(missing_tags)}"
 
@@ -1047,14 +1125,15 @@ def _ensure_inbox_file() -> None:
 
 
 def get_max_inbox_id() -> int:
-    if not GLOBAL_INBOX.exists():
-        return 0
-    content = read_text(GLOBAL_INBOX)
     max_id = 0
-    for match in re.finditer(r"^##\s+INBOX-(\d+)\b", content, re.MULTILINE):
-        val = int(match.group(1))
-        if val > max_id:
-            max_id = val
+    for path in (GLOBAL_INBOX, GLOBAL_INBOX_ARCHIVE):
+        if not path.exists():
+            continue
+        content = read_text(path)
+        for match in re.finditer(r"^##\s+INBOX-(\d+)\b", content, re.MULTILINE):
+            val = int(match.group(1))
+            if val > max_id:
+                max_id = val
     return max_id
 
 
@@ -1112,7 +1191,7 @@ def cmd_inbox_add(
     criteria: str = "",
     content_note: str = "",
 ) -> str:
-    tags = parse_tags(raw_tags)
+    tags = validate_tags(parse_tags(raw_tags))
     tag_str = " ".join(f"#{t}" for t in tags)
     display_title = sanitize_table_cell(title)
     if not display_title:
@@ -1217,72 +1296,52 @@ def _extract_candidate_body(block: str) -> str:
     return "\n".join(lines)
 
 
-def cmd_inbox_promote(
-    inbox_id: str,
-    exp_type: str = "踩坑+复用方法",
-    sink_proj: str | None = None,
-    agent: str = "Agent",
-    title_override: str | None = None,
-) -> str:
-    norm_id = _normalize_inbox_id(inbox_id)
-    if not GLOBAL_INBOX.exists():
-        print(f"错误: 找不到收件箱文件 {GLOBAL_INBOX}", file=sys.stderr)
-        sys.exit(1)
+def _strip_hashtags(text: str) -> str:
+    cleaned = re.sub(r"(?:^|[\s（(\[|，,])#[^\s#|,，。）\]]+", "", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
-    with WorkspaceLock():
-        content = read_text(GLOBAL_INBOX)
-        items = _parse_inbox_sections(content)
-        target = next((it for it in items if it["id"] == norm_id), None)
-        if not target:
-            print(f"错误: 在收件箱中找不到条目 {norm_id}", file=sys.stderr)
-            sys.exit(1)
 
-        if target["status_kind"] == "promoted":
-            print(f"错误: {norm_id} 已提升（{target['status_raw']}），跳过重复提升。", file=sys.stderr)
-            sys.exit(1)
-        if target["status_kind"] == "closed":
-            print(f"错误: {norm_id} 已关闭/驳回（{target['status_raw']}），无法提升。", file=sys.stderr)
-            sys.exit(1)
+def _normalize_inbox_id_list(raw_ids: str | list[str]) -> list[str]:
+    raw_list = [raw_ids] if isinstance(raw_ids, str) else list(raw_ids)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        for tok in re.split(r"[,，\s]+", item.strip()):
+            if not tok:
+                continue
+            nid = _normalize_inbox_id(tok)
+            if nid not in seen:
+                seen.add(nid)
+                result.append(nid)
+    return result
 
+
+def _append_inbox_blocks_to_sink(sink_proj: str, blocks: list[tuple[str, str]], exp_ref: str) -> Path | None:
+    sink_dir = find_project_dir(sink_proj)
+    if not sink_dir:
+        _warn_stderr(f"警告: 找不到下沉目标项目 '{sink_proj}'，跳过项目下沉。")
+        return None
+    sink_relpath = WORKSPACE_PROJECT["sink_relpath"]
+    sink_file = sink_dir / sink_relpath
+    sink_file.parent.mkdir(parents=True, exist_ok=True)
+    today = datetime.date.today().strftime("%Y-%m-%d")
+
+    rendered = [f"<!-- 源自 {nid}（{today}，关联 {exp_ref}） -->\n{blk.strip()}" for nid, blk in blocks]
+    addition = "\n\n---\n\n".join(rendered) + "\n"
+    if sink_file.exists():
+        old = read_text(sink_file).rstrip()
+        write_text(sink_file, old + "\n\n" + addition)
+    else:
+        header = f"# {sink_dir.name} 踩坑与复用经验下沉库\n\n关联全局经验：`{exp_ref}`\n\n"
+        write_text(sink_file, header + addition)
+    print(f"完整配方已下沉写入: {sink_file}")
+    return sink_file
+
+
+def _update_inbox_status_blocks(content: str, updates: list[tuple[dict[str, str], str]]) -> str:
+    new_content = content
+    for target, new_status_line in sorted(updates, key=lambda pair: int(pair[0]["start"]), reverse=True):
         block = target["block"]
-        raw_title = re.sub(
-            rf"^##\s+{re.escape(norm_id)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)",
-            "",
-            target["header"],
-        ).strip()
-        final_title = (title_override or raw_title).strip()
-        tags = extract_hashtags(block)
-
-        phenomenon = _extract_inbox_field(block, ("现象", "Phenomenon"))
-        cause = _extract_inbox_field(block, ("定位", "原因", "Cause"))
-        solution = _extract_inbox_field(block, ("处理", "正确做法", "Solution"))
-        criteria = _extract_inbox_field(block, ("判据", "验证", "Criteria"))
-        source = _extract_inbox_field(block, ("来源", "Source"))
-        candidate_body = _extract_candidate_body(block)
-
-        if candidate_body:
-            if not solution:
-                solution = candidate_body
-            elif candidate_body not in solution:
-                solution = f"{solution}\n补充内容：{candidate_body}"
-
-        if not phenomenon and source:
-            phenomenon = f"来自收件箱 {norm_id}（{source}）"
-
-        exp_id = cmd_exp_add(
-            title=final_title,
-            exp_type=exp_type,
-            phenomenon=phenomenon,
-            cause=cause,
-            solution=solution,
-            criteria=criteria,
-            sink_proj=sink_proj,
-            agent=agent if agent != "Agent" else (source or agent),
-            raw_tags=tags or None,
-        )
-
-        today = datetime.date.today().strftime("%Y-%m-%d")
-        new_status_line = f"处理状态：已提升（{exp_id}，{today}）"
         if re.search(r"^(?:处理状态|Status)[：:].*$", block, re.MULTILINE):
             updated_block = re.sub(
                 r"^(?:处理状态|Status)[：:].*$",
@@ -1293,16 +1352,229 @@ def cmd_inbox_promote(
             )
         else:
             updated_block = block.rstrip() + f"\n{new_status_line}"
-
         start = int(target["start"])
         end = int(target["end"])
-        tail = content[end:].lstrip("\n")
+        tail = new_content[end:].lstrip("\n")
         sep = "\n\n" if tail else "\n"
-        new_content = content[:start] + updated_block.rstrip() + sep + tail
-        write_text(GLOBAL_INBOX, new_content.rstrip() + "\n")
+        new_content = new_content[:start] + updated_block.rstrip() + sep + tail
+    return new_content.rstrip() + "\n"
 
-    print(f"成功将 {norm_id} 提升为正式经验: {exp_id}")
+
+def cmd_inbox_promote(
+    inbox_ids: str | list[str],
+    exp_type: str = "踩坑+复用方法",
+    sink_proj: str | None = None,
+    agent: str = "Agent",
+    title_override: str | None = None,
+    raw_tags: list[str] | None = None,
+    merge_into: str | None = None,
+) -> str:
+    norm_ids = _normalize_inbox_id_list(inbox_ids)
+    if not norm_ids:
+        print("错误: 请至少指定一个收件箱条目编号（如 INBOX-001）。", file=sys.stderr)
+        sys.exit(1)
+    if not GLOBAL_INBOX.exists():
+        print(f"错误: 找不到收件箱文件 {GLOBAL_INBOX}", file=sys.stderr)
+        sys.exit(1)
+
+    with WorkspaceLock():
+        content = read_text(GLOBAL_INBOX)
+        items = _parse_inbox_sections(content)
+        by_id = {it["id"]: it for it in items}
+
+        targets: list[dict[str, str]] = []
+        for nid in norm_ids:
+            target = by_id.get(nid)
+            if not target:
+                print(f"错误: 在收件箱中找不到条目 {nid}", file=sys.stderr)
+                sys.exit(1)
+            if target["status_kind"] == "promoted":
+                print(f"错误: {nid} 已提升（{target['status_raw']}），跳过重复提升。", file=sys.stderr)
+                sys.exit(1)
+            if target["status_kind"] == "closed":
+                print(f"错误: {nid} 已关闭/驳回（{target['status_raw']}），无法提升。", file=sys.stderr)
+                sys.exit(1)
+            targets.append(target)
+
+        if raw_tags is not None:
+            tags = validate_tags(parse_tags(raw_tags))
+        else:
+            collected_tags: list[str] = []
+            for t in targets:
+                collected_tags.extend(extract_hashtags(t["block"]))
+            tags = validate_tags(parse_tags(collected_tags))
+
+        clean_titles: list[str] = []
+        phenomena: list[str] = []
+        causes: list[str] = []
+        solutions: list[str] = []
+        criterias: list[str] = []
+        sources: list[str] = []
+
+        for t in targets:
+            nid = t["id"]
+            block = t["block"]
+            raw_title = re.sub(
+                rf"^##\s+{re.escape(nid)}(?:｜\d{{4}}-\d{{2}}-\d{{2}}｜|\s+)",
+                "",
+                t["header"],
+            ).strip()
+            clean_titles.append(_strip_hashtags(raw_title) or raw_title)
+
+            ph = _extract_inbox_field(block, ("现象", "Phenomenon"))
+            ca = _extract_inbox_field(block, ("定位", "原因", "Cause"))
+            so = _extract_inbox_field(block, ("处理", "正确做法", "Solution"))
+            cr = _extract_inbox_field(block, ("判据", "验证", "Criteria"))
+            sr = _extract_inbox_field(block, ("来源", "Source"))
+            cb = _extract_candidate_body(block)
+            if cb:
+                if not so:
+                    so = cb
+                elif cb not in so:
+                    so = f"{so}\n补充内容：{cb}"
+            if not ph and sr:
+                ph = f"来自收件箱 {nid}（{sr}）"
+
+            prefix = f"[{nid}] " if len(targets) > 1 else ""
+            if ph:
+                phenomena.append(f"{prefix}{ph}")
+            if ca:
+                causes.append(f"{prefix}{ca}")
+            if so:
+                solutions.append(f"{prefix}{so}")
+            if cr:
+                criterias.append(f"{prefix}{cr}")
+            if sr and sr not in sources:
+                sources.append(sr)
+
+        effective_agent = agent if agent != "Agent" else (", ".join(sources) if sources else agent)
+        today = datetime.date.today().strftime("%Y-%m-%d")
+
+        if merge_into:
+            target_exp = _normalize_exp_id(merge_into)
+            sink_file = (
+                _append_inbox_blocks_to_sink(sink_proj, [(t["id"], t["block"]) for t in targets], target_exp)
+                if sink_proj
+                else None
+            )
+            summary_bits = [f"并入收件箱条目 {', '.join(norm_ids)}：{'；'.join(clean_titles)}"]
+            if solutions:
+                summary_bits.append(f"处理要点：{'；'.join(solutions)}")
+            sink_dir = find_project_dir(sink_proj) if (sink_file and sink_proj) else None
+            if sink_dir:
+                summary_bits.append(f"完整详情已下沉：{sink_dir.name}/{WORKSPACE_PROJECT['sink_relpath']}")
+            cmd_exp_update(target_exp, " | ".join(summary_bits), agent=effective_agent)
+
+            sink_suffix = f" + 下沉 {sink_dir.name}" if sink_dir else ""
+            status_line = f"处理状态：已提升（并入 {target_exp}{sink_suffix}，{today}）"
+            new_content = _update_inbox_status_blocks(content, [(t, status_line) for t in targets])
+            write_text(GLOBAL_INBOX, new_content)
+            print(f"成功将 {', '.join(norm_ids)} 并入已有经验: {target_exp}")
+            return target_exp
+
+        if len(targets) == 1:
+            final_title = (title_override or clean_titles[0]).strip()
+            exp_id = cmd_exp_add(
+                title=final_title,
+                exp_type=exp_type,
+                phenomenon="；".join(phenomena),
+                cause="；".join(causes),
+                solution="；".join(solutions),
+                criteria="；".join(criterias),
+                sink_proj=sink_proj,
+                agent=effective_agent,
+                raw_tags=tags or None,
+            )
+            status_line = f"处理状态：已提升（{exp_id}，{today}）"
+            new_content = _update_inbox_status_blocks(content, [(targets[0], status_line)])
+            write_text(GLOBAL_INBOX, new_content)
+            print(f"成功将 {norm_ids[0]} 提升为正式经验: {exp_id}")
+            return exp_id
+
+        final_title = (title_override or f"{clean_titles[0]}（合并 {len(targets)} 项）").strip()
+        sink_dir = find_project_dir(sink_proj) if sink_proj else None
+        solution_text = "；".join(solutions)
+        if sink_dir:
+            rel_s = WORKSPACE_PROJECT["sink_relpath"]
+            note = f"完整原始配方（{', '.join(norm_ids)}）已下沉至 {sink_dir.name}/{rel_s}"
+            solution_text = f"{solution_text}；{note}" if solution_text else note
+
+        exp_id = cmd_exp_add(
+            title=final_title,
+            exp_type=exp_type,
+            phenomenon="；".join(phenomena),
+            cause="；".join(causes),
+            solution=solution_text,
+            criteria="；".join(criterias),
+            sink_proj=None,
+            agent=effective_agent,
+            raw_tags=tags or None,
+        )
+        if sink_dir and sink_proj:
+            _append_inbox_blocks_to_sink(sink_proj, [(t["id"], t["block"]) for t in targets], exp_id)
+            status_line = f"处理状态：已提升（合并入 {exp_id} + 下沉 {sink_dir.name}，{today}）"
+        else:
+            status_line = f"处理状态：已提升（合并入 {exp_id}，{today}）"
+
+        new_content = _update_inbox_status_blocks(content, [(t, status_line) for t in targets])
+        write_text(GLOBAL_INBOX, new_content)
+
+    print(f"成功将 {', '.join(norm_ids)} 合并提升为正式经验: {exp_id}")
     return exp_id
+
+
+def cmd_inbox_archive(dry_run: bool = False) -> None:
+    """Archive promoted/dismissed inbox items into a sibling archive markdown file."""
+    if not GLOBAL_INBOX.exists():
+        print(f"收件箱文件不存在: {GLOBAL_INBOX}")
+        return
+
+    with WorkspaceLock():
+        content = read_text(GLOBAL_INBOX)
+        items = _parse_inbox_sections(content)
+        to_archive = [it for it in items if it["status_kind"] in ("promoted", "closed")]
+        keep = [it for it in items if it["status_kind"] == "pending"]
+
+        if not to_archive:
+            print("没有需要归档的已处理收件箱条目。")
+            return
+
+        archived_ids = [it["id"] for it in to_archive]
+        if dry_run:
+            print(f"[DRY-RUN] 可归档 {len(to_archive)} 条已处理条目 -> {GLOBAL_INBOX_ARCHIVE}")
+            print("条目清单: " + ", ".join(archived_ids))
+            print(f"归档后保留待巡检条目: {len(keep)} 条")
+            return
+
+        first_start = int(items[0]["start"]) if items else len(content)
+        preamble = content[:first_start].rstrip()
+        if not preamble:
+            preamble = "# Memory Inbox\n\n## Pending Candidates" if WORKSPACE_LANG == "en" else "# 记忆收件箱\n\n## 当前候选"
+
+        if keep:
+            new_inbox = preamble + "\n\n" + "\n\n".join(it["block"].strip() for it in keep) + "\n"
+        else:
+            new_inbox = preamble + "\n"
+
+        archive_body = "\n\n".join(it["block"].strip() for it in to_archive) + "\n"
+        if GLOBAL_INBOX_ARCHIVE.exists():
+            old_arc = read_text(GLOBAL_INBOX_ARCHIVE).rstrip()
+            new_arc = old_arc + "\n\n" + archive_body
+        else:
+            arc_title = "# Memory Inbox Archive" if WORKSPACE_LANG == "en" else "# 记忆收件箱归档"
+            arc_note = (
+                "Archived promoted/dismissed inbox items (IDs remain reserved to avoid collisions)."
+                if WORKSPACE_LANG == "en"
+                else "说明：本文件存放已提升（promoted）或已驳回（dismissed）的历史收件箱条目，保留 `INBOX-XXX` 标题以防编号撞车。"
+            )
+            new_arc = f"{arc_title}\n\n{arc_note}\n\n{archive_body}"
+
+        write_text(GLOBAL_INBOX_ARCHIVE, new_arc)
+        write_text(GLOBAL_INBOX, new_inbox)
+
+    print(f"已归档 {len(to_archive)} 条收件箱历史条目 -> {GLOBAL_INBOX_ARCHIVE}")
+    print("归档编号: " + ", ".join(archived_ids))
+    print(f"当前收件箱保留待巡检条目: {len(keep)} 条")
 
 
 def cmd_inbox_dismiss(inbox_id: str, reason: str = "") -> None:
@@ -1619,6 +1891,162 @@ def cmd_handoff_record(
         cmd_project_update(proj_key, f"{now_str.split()[0]} {safe_status}")
 
 
+CACHE_DIR_NAMES = {
+    "node_modules",
+    ".venv",
+    "venv",
+    ".remotion",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+}
+URL_ENCODED_NAME_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+SETUP_START_MARKER = "<!-- agent-shared-workspace:start -->"
+SETUP_END_MARKER = "<!-- agent-shared-workspace:end -->"
+
+
+def _fmt_size(size_bytes: int) -> str:
+    mb = size_bytes / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB ({mb:.1f} MB)"
+    return f"{mb:.1f} MB"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cmd_project_audit(proj_key: str | None = None, top: int = 10, min_dup_mb: float = 5.0) -> None:
+    """Read-only disk usage, cache, and exact duplicate large-file audit for projects."""
+    top = max(1, int(top))
+    min_dup_bytes = int(max(0.1, float(min_dup_mb)) * 1024 * 1024)
+
+    if not proj_key:
+        print(f"=== Workspace 全量项目磁盘占用总览（只读，Top {top}） ===")
+        if not WORKSPACE_ROOT.exists():
+            print("工作空间目录不存在。")
+            return
+        rows: list[tuple[int, int, str]] = []
+        total_all = 0
+        for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and PROJECT_DIR_RE.match(entry.name):
+                sz = 0
+                cnt = 0
+                for dp, _, fns in os.walk(entry):
+                    for fn in fns:
+                        try:
+                            sz += (Path(dp) / fn).stat().st_size
+                            cnt += 1
+                        except OSError:
+                            continue
+                total_all += sz
+                rows.append((sz, cnt, entry.name))
+        if not rows:
+            print("当前暂无符合规范的项目目录。")
+            return
+        rows.sort(reverse=True, key=lambda x: x[0])
+        for idx, (sz, cnt, name) in enumerate(rows[:top], start=1):
+            print(f"{idx:>2}. {name:<45} {_fmt_size(sz):>16} ({cnt} files)")
+        print(f"\n合计 {len(rows)} 个项目，总占用：{_fmt_size(total_all)}（只读审计，未删除任何文件）")
+        return
+
+    p_dir = find_project_dir(proj_key)
+    if not p_dir:
+        print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
+        sys.exit(1)
+
+    total_bytes = 0
+    file_count = 0
+    bucket_bytes: dict[str, int] = {}
+    bucket_files: dict[str, int] = {}
+    cache_bytes: dict[str, int] = {}
+    all_files: list[tuple[int, str]] = []
+    size_groups: dict[int, list[str]] = {}
+
+    for dp, _, fns in os.walk(p_dir):
+        cur = Path(dp)
+        rel_parts = cur.relative_to(p_dir).parts
+        cache_root = None
+        for idx, part in enumerate(rel_parts):
+            if part in CACHE_DIR_NAMES:
+                cache_root = "/".join(rel_parts[: idx + 1])
+                break
+        for fn in fns:
+            fp = cur / fn
+            try:
+                sz = fp.stat().st_size
+            except OSError:
+                continue
+            total_bytes += sz
+            file_count += 1
+            rel_file = fp.relative_to(p_dir)
+            top_key = rel_file.parts[0] if len(rel_file.parts) > 1 else "(root)"
+            rel_posix = str(rel_file).replace("\\", "/")
+            bucket_bytes[top_key] = bucket_bytes.get(top_key, 0) + sz
+            bucket_files[top_key] = bucket_files.get(top_key, 0) + 1
+            all_files.append((sz, rel_posix))
+            if cache_root:
+                cache_bytes[cache_root] = cache_bytes.get(cache_root, 0) + sz
+            if sz >= min_dup_bytes:
+                size_groups.setdefault(sz, []).append(rel_posix)
+
+    print(f"=== 项目磁盘只读体检: {p_dir.name} ===")
+    print(f"总占用: {_fmt_size(total_bytes)}（共 {file_count} 个文件，零删除）")
+
+    print("\n【一级子目录占用】:")
+    for key, sz in sorted(bucket_bytes.items(), key=lambda x: x[1], reverse=True):
+        pct = (sz / total_bytes * 100.0) if total_bytes else 0.0
+        print(f"- {key:<32} {_fmt_size(sz):>14} ({pct:5.1f}%, {bucket_files[key]} files)")
+
+    print("\n【可重建缓存目录】:")
+    if cache_bytes:
+        for cpath, sz in sorted(cache_bytes.items(), key=lambda x: x[1], reverse=True):
+            print(f"- {cpath}: {_fmt_size(sz)}")
+        print(f"可重建缓存合计: {_fmt_size(sum(cache_bytes.values()))}")
+    else:
+        print("- 未检出 node_modules / .venv / .remotion / __pycache__ 等缓存目录。")
+
+    dup_groups: list[tuple[int, list[str]]] = []
+    for sz, paths in size_groups.items():
+        if len(paths) < 2:
+            continue
+        by_hash: dict[str, list[str]] = {}
+        for rel_p in paths:
+            try:
+                digest = _sha256_file(p_dir / rel_p)
+            except OSError:
+                continue
+            by_hash.setdefault(digest, []).append(rel_p)
+        for same_paths in by_hash.values():
+            if len(same_paths) >= 2:
+                dup_groups.append((sz, sorted(same_paths)))
+
+    print(f"\n【完全重复大文件（>= {min_dup_mb:.1f} MB，SHA-256 精确核验）】:")
+    if dup_groups:
+        reclaimable = 0
+        for sz, paths in sorted(dup_groups, key=lambda x: x[0] * (len(x[1]) - 1), reverse=True):
+            reclaimable += sz * (len(paths) - 1)
+            print(f"- 单文件 {_fmt_size(sz)} x {len(paths)} 份（可省 {_fmt_size(sz * (len(paths) - 1))}）:")
+            for rp in paths:
+                print(f"    * {rp}")
+        print(f"重复大文件可释放空间合计: {_fmt_size(reclaimable)}")
+    else:
+        print("- 未发现完全重复的大文件。")
+
+    print(f"\n【Top {top} 最大单文件】:")
+    for idx, (sz, rel_p) in enumerate(sorted(all_files, reverse=True, key=lambda x: x[0])[:top], start=1):
+        print(f"{idx:>2}. {_fmt_size(sz):>14}  {rel_p}")
+
+
 # -------------------------------------------------------------
 # Status, Guard and Git Operations
 # -------------------------------------------------------------
@@ -1638,16 +2066,41 @@ def cmd_guard() -> None:
     print("[GUARD OK] 工作树干净，无未提交改动。")
 
 
+CLOSED_STATUS_MARKERS = (
+    "全部完结",
+    "已完结",
+    "已归档",
+    "已完成",
+    "已交付完结",
+    "archived",
+    "completed",
+    "closed",
+    "done",
+)
+STRONG_ACTIVE_MARKERS = ("进行中", "待用户审片", "待审片", "in progress", "wip")
+ACTIVE_STATUS_MARKERS = ("进行中", "待", "验证", "in progress", "pending", "wip")
+
+
+def _is_active_status_cell(status_cell: str) -> bool:
+    lower = status_cell.lower()
+    has_strong_active = any(m in lower for m in STRONG_ACTIVE_MARKERS)
+    has_closed = any(m in lower for m in CLOSED_STATUS_MARKERS)
+    if has_closed and not has_strong_active:
+        return False
+    return any(m in lower for m in ACTIVE_STATUS_MARKERS)
+
+
 def cmd_status(guard: bool = False) -> None:
     print(f"=== Workspace 当前全局状态概览 ({WORKSPACE_ROOT}) ===")
     if GLOBAL_BOARD.exists():
         content = read_text(GLOBAL_BOARD)
         print("\n【进行中 / 重点项目】:")
         for line in content.splitlines():
-            if re.match(r"^\|\s*\d{3,}\s*\|", line) and (
-                "进行中" in line or "待" in line or "验证" in line or "in progress" in line.lower()
-            ):
-                print(line)
+            if re.match(r"^\|\s*\d{3,}\s*\|", line):
+                parts = [p.strip() for p in line.split("|")]
+                status_cell = parts[3] if len(parts) >= 5 else line
+                if _is_active_status_cell(status_cell):
+                    print(line)
 
     print("\n【Git 变更状态】:")
     is_repo, dirty_lines, err = get_dirty_files()
@@ -1817,10 +2270,36 @@ def cmd_doctor(strict: bool = False) -> None:
         elif row_ids:
             ok("所有非下沉 EXP 均有对应正文段落。")
 
-    # 4. Inbox backlog
+        # Tag compliance check
+        bad_tags: list[str] = []
+        seen_bad: set[str] = set()
+        for line in log_text.splitlines():
+            if line.startswith("| EXP-") or line.startswith("### EXP-") or line.startswith("- 标签：") or line.startswith("- Tags:"):
+                for tag in extract_hashtags(line):
+                    if not ASCII_LOWER_TAG_RE.match(tag) and tag not in seen_bad:
+                        seen_bad.add(tag)
+                        bad_tags.append(tag)
+        if bad_tags:
+            sample = ", ".join(f"#{t}" for t in bad_tags[:6])
+            warn(f"发现 {len(bad_tags)} 个非全小写英文标签（示例: {sample}）；建议统一为小写英文短标签。")
+        elif row_ids:
+            ok("所有 EXP 标签均符合全小写英文规范。")
+
+        # File bloat check
+        log_kb = GLOBAL_LOG.stat().st_size / 1024.0
+        if log_kb > WORKSPACE_LOG_WARN_KB:
+            warn(
+                f"经验日志体积偏大 ({log_kb:.1f} KB > 阈值 {WORKSPACE_LOG_WARN_KB} KB)；"
+                "建议将项目专属细节下沉或归档冷条目。"
+            )
+        else:
+            ok(f"经验日志体积健康 ({log_kb:.1f} KB / 阈值 {WORKSPACE_LOG_WARN_KB} KB)。")
+
+    # 4. Inbox backlog & archive hygiene
     if GLOBAL_INBOX.is_file():
         items = _parse_inbox_sections(read_text(GLOBAL_INBOX))
         pending_items = [it for it in items if it["status_kind"] == "pending"]
+        processed_items = [it for it in items if it["status_kind"] in ("promoted", "closed")]
         if pending_items:
             warn(
                 f"记忆收件箱有 {len(pending_items)} 条待巡检候选（"
@@ -1829,10 +2308,19 @@ def cmd_doctor(strict: bool = False) -> None:
                 + "）；请及时 inbox promote 或 inbox dismiss。"
             )
         else:
-            ok(f"记忆收件箱无积压待巡检条目（总条目 {len(items)} 条）。")
+            ok(f"记忆收件箱无积压待巡检条目（当前条目 {len(items)} 条）。")
 
-    # 5. Project numbering
+        if len(processed_items) >= WORKSPACE_INBOX_ARCHIVE_WARN:
+            warn(
+                f"记忆收件箱已有 {len(processed_items)} 条已处理历史条目（阈值 {WORKSPACE_INBOX_ARCHIVE_WARN}），"
+                "建议运行 `inbox archive` 归档瘦身。"
+            )
+        else:
+            ok(f"收件箱已处理留存条目可控 ({len(processed_items)}/{WORKSPACE_INBOX_ARCHIVE_WARN})。")
+
+    # 5. Project numbering, index sync & abnormal subdirs
     proj_counts: dict[int, list[str]] = {}
+    proj_dirs_on_disk: list[Path] = []
     if WORKSPACE_ROOT.exists():
         for entry in sorted(WORKSPACE_ROOT.iterdir(), key=lambda x: x.name):
             if entry.is_dir():
@@ -1840,6 +2328,7 @@ def cmd_doctor(strict: bool = False) -> None:
                 if pm:
                     pid = int(pm.group(1))
                     proj_counts.setdefault(pid, []).append(entry.name)
+                    proj_dirs_on_disk.append(entry)
     total_projs = sum(len(v) for v in proj_counts.values())
     max_pid = max(proj_counts.keys(), default=0)
     dup_projs = {pid: names for pid, names in proj_counts.items() if len(names) > 1}
@@ -1848,6 +2337,29 @@ def cmd_doctor(strict: bool = False) -> None:
         warn(f"共 {total_projs} 个项目（最大 P{max_pid:03d}），存在重复编号: {dup_desc}")
     else:
         ok(f"共 {total_projs} 个项目，编号连续唯一（最大 P{max_pid:03d}）。")
+
+    if GLOBAL_INDEX and GLOBAL_INDEX.is_file() and proj_dirs_on_disk:
+        index_text = read_text(GLOBAL_INDEX)
+        missing_in_index = [p.name for p in proj_dirs_on_disk if p.name not in index_text]
+        if missing_in_index:
+            sample = ", ".join(missing_in_index[:5])
+            warn(f"项目索引 ({GLOBAL_INDEX.name}) 缺少 {len(missing_in_index)} 个磁盘项目: {sample}")
+        else:
+            ok(f"项目索引 ({GLOBAL_INDEX.name}) 已覆盖全部 {len(proj_dirs_on_disk)} 个磁盘项目。")
+
+    if proj_dirs_on_disk:
+        bad_subdirs: list[str] = []
+        for p_entry in proj_dirs_on_disk:
+            try:
+                for sub in p_entry.iterdir():
+                    if sub.is_dir() and URL_ENCODED_NAME_RE.search(sub.name):
+                        bad_subdirs.append(f"{p_entry.name}/{sub.name}")
+            except OSError:
+                continue
+        if bad_subdirs:
+            warn(f"检出 {len(bad_subdirs)} 个疑似 URL 编码异常子目录: {', '.join(bad_subdirs[:5])}")
+        else:
+            ok("未检出异常 URL 编码项目子目录。")
 
     # 6. Git & lock safety
     is_repo, dirty_lines, git_err = get_dirty_files()
@@ -1867,6 +2379,175 @@ def cmd_doctor(strict: bool = False) -> None:
     print(f"\n体检完成: {errors} error(s), {warnings} warning(s).")
     if errors > 0 or (strict and warnings > 0):
         sys.exit(1)
+
+
+def _setup_rule_block(ws_root: Path, lang: str) -> str:
+    ws_str = str(ws_root)
+    if lang == "en":
+        body = (
+            f"## Shared Agent Workspace\n\n"
+            f"- Workspace root: `{ws_str}` (or set `AGENT_WORKSPACE_ROOT`).\n"
+            f"- Before debugging or adopting a new library: run `exp search` / `exp get`.\n"
+            f"- Stage unconfirmed lessons with `inbox add`; promote after review via `inbox promote`.\n"
+            f"- Create new projects with `project new` and record milestones with `handoff`.\n"
+            f"- Before finishing: run `doctor`, `guard`, and `commit -m \"...\"`.\n"
+            f"- Full rules live in `{ws_str}/AGENTS.md`."
+        )
+    else:
+        body = (
+            f"## 共享工作空间约定（agent-shared-workspace）\n\n"
+            f"- 共享工作空间根目录：`{ws_str}`（或通过 `AGENT_WORKSPACE_ROOT` 传入）。\n"
+            f"- 排障/用新库前先 `exp search` / `exp get`；待确认新坑先 `inbox add` 进收件箱。\n"
+            f"- 建项目统一用 `project new`，阶段交接用 `handoff`，结束前运行 `guard` 与 `commit`。\n"
+            f"- 完整规范见 `{ws_str}/AGENTS.md`。"
+        )
+    return f"{SETUP_START_MARKER}\n{body}\n{SETUP_END_MARKER}\n"
+
+
+def _write_marked_markdown(target: Path, block: str) -> tuple[bool, Path | None]:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    bak_path: Path | None = None
+    if target.exists():
+        bak_path = target.with_name(f"{target.name}.bak")
+        shutil.copy2(target, bak_path)
+        old_text = read_text(target)
+        pat = re.compile(
+            rf"{re.escape(SETUP_START_MARKER)}.*?{re.escape(SETUP_END_MARKER)}\n?",
+            re.DOTALL,
+        )
+        if pat.search(old_text):
+            new_text = pat.sub(lambda _m: block, old_text, count=1)
+        else:
+            sep = "\n\n" if old_text.strip() else ""
+            new_text = old_text.rstrip() + sep + block
+    else:
+        new_text = block
+    write_text(target, new_text)
+    return True, bak_path
+
+
+def _write_cursor_mcp_json(target: Path, server_cfg: dict[str, Any]) -> Path | None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    bak_path: Path | None = None
+    data: dict[str, Any] = {}
+    if target.exists():
+        raw = read_text(target).strip()
+        if raw:
+            try:
+                loaded = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                print(f"错误: {target} 不是有效 JSON，已中止写入以防覆盖原配置: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(loaded, dict):
+                print(f"错误: {target} 根节点必须是 JSON 对象。", file=sys.stderr)
+                sys.exit(1)
+            data = loaded
+        bak_path = target.with_name(f"{target.name}.bak")
+        shutil.copy2(target, bak_path)
+
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        print(f"错误: {target} 中的 mcpServers 必须是对象。", file=sys.stderr)
+        sys.exit(1)
+    servers["agent-shared-workspace"] = server_cfg
+    write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return bak_path
+
+
+def cmd_setup(
+    client: str = "all",
+    lang: str | None = None,
+    workspace: str | None = None,
+    command_mode: str = "auto",
+    write: bool = False,
+    home_dir: str | None = None,
+) -> None:
+    """Preview (default) or safely write (--write) multi-client MCP & thin rule configs."""
+    ws_root = Path(workspace).expanduser().resolve() if workspace else WORKSPACE_ROOT
+    target_lang = (lang or WORKSPACE_LANG).strip().lower()
+    base_home = Path(home_dir).expanduser().resolve() if home_dir else Path.home()
+
+    if command_mode == "pip":
+        mcp_entry: dict[str, Any] = {
+            "command": "agent-workspace-mcp",
+            "args": [],
+            "env": {"AGENT_WORKSPACE_ROOT": str(ws_root)},
+        }
+    elif command_mode == "uvx":
+        mcp_entry = {
+            "command": "uvx",
+            "args": ["agent-shared-workspace"],
+            "env": {"AGENT_WORKSPACE_ROOT": str(ws_root)},
+        }
+    else:
+        if shutil.which("agent-workspace-mcp"):
+            mcp_entry = {
+                "command": "agent-workspace-mcp",
+                "args": [],
+                "env": {"AGENT_WORKSPACE_ROOT": str(ws_root)},
+            }
+        else:
+            mcp_entry = {
+                "command": "uvx",
+                "args": ["agent-shared-workspace"],
+                "env": {"AGENT_WORKSPACE_ROOT": str(ws_root)},
+            }
+
+    rule_block = _setup_rule_block(ws_root, target_lang)
+    mcp_snippet = json.dumps({"mcpServers": {"agent-shared-workspace": mcp_entry}}, ensure_ascii=False, indent=2)
+    clients = ["claude", "codex", "cursor", "antigravity", "dsh"] if client == "all" else [client]
+
+    if not write:
+        print("=== Agent Shared Workspace Onboarding [PREVIEW - 只读预览，未修改任何文件] ===")
+        print(f"目标工作空间: {ws_root}")
+        print(f"语言模式: {target_lang} | MCP 启动命令: {mcp_entry['command']}")
+        print("\n[通用 MCP Server JSON 配置片段]:")
+        print(mcp_snippet)
+
+        for c in clients:
+            print(f"\n--- {c} ---")
+            if c == "claude":
+                print(f"规则目标文件: {base_home / '.claude' / 'CLAUDE.md'}")
+                print("插件安装（可选）: /plugin marketplace add MAHONGHAO1/agent-shared-workspace")
+                print(rule_block.rstrip())
+            elif c == "codex":
+                print(f"规则目标文件: {base_home / '.codex' / 'AGENTS.md'}")
+                print(rule_block.rstrip())
+            elif c == "cursor":
+                print(f"MCP 配置文件: {base_home / '.cursor' / 'mcp.json'}")
+                print(mcp_snippet)
+            elif c == "antigravity":
+                print("Skill 安装: npx skills add MAHONGHAO1/agent-shared-workspace")
+                print("或在 Antigravity MCP 配置中加入上面的 `agent-shared-workspace` JSON 块。")
+            elif c == "dsh":
+                print(f"规则目标文件: {base_home / '.dsh' / 'AGENTS.md'}")
+                print("DSH 插件目录: integrations/deepseek-harness/（内置 shared-workspace Skill）")
+                print(rule_block.rstrip())
+
+        print("\n提示: 如需自动写入受管配置文件（带 .bak 备份与幂等标记块），请显式追加 `--write`。")
+        return
+
+    print("=== Agent Shared Workspace Onboarding [WRITE MODE] ===")
+    print(f"基准用户目录: {base_home} | 工作空间: {ws_root}")
+    for c in clients:
+        if c == "claude":
+            target = base_home / ".claude" / "CLAUDE.md"
+            _, bak = _write_marked_markdown(target, rule_block)
+            print(f"[OK] claude -> {target}" + (f" (备份: {bak})" if bak else ""))
+        elif c == "codex":
+            target = base_home / ".codex" / "AGENTS.md"
+            _, bak = _write_marked_markdown(target, rule_block)
+            print(f"[OK] codex -> {target}" + (f" (备份: {bak})" if bak else ""))
+        elif c == "dsh":
+            target = base_home / ".dsh" / "AGENTS.md"
+            _, bak = _write_marked_markdown(target, rule_block)
+            print(f"[OK] dsh -> {target}" + (f" (备份: {bak})" if bak else ""))
+        elif c == "cursor":
+            target = base_home / ".cursor" / "mcp.json"
+            bak = _write_cursor_mcp_json(target, mcp_entry)
+            print(f"[OK] cursor -> {target}" + (f" (备份: {bak})" if bak else ""))
+        elif c == "antigravity":
+            print("[INFO] antigravity 请执行 `npx skills add MAHONGHAO1/agent-shared-workspace` 或将上述 MCP JSON 加入配置（未覆盖已有文件）。")
 
 
 # -------------------------------------------------------------
@@ -1946,16 +2627,21 @@ def main() -> None:
         help="按状态筛选（pending/promoted/dismissed/closed/all，默认 all）",
     )
 
-    inbox_promote_p = inbox_sub.add_parser("promote", help="将收件箱条目原子提升为正式 EXP-XXX")
-    inbox_promote_p.add_argument("inbox_id", help="收件箱编号，如 INBOX-001 或 001")
+    inbox_promote_p = inbox_sub.add_parser("promote", help="将收件箱条目原子提升为正式 EXP-XXX（支持多条合并或并入已有 EXP）")
+    inbox_promote_p.add_argument("inbox_ids", nargs="+", help="收件箱编号，如 INBOX-001 或 INBOX-007 INBOX-008")
     inbox_promote_p.add_argument("--type", default="踩坑+复用方法", help="经验类型")
     inbox_promote_p.add_argument("--sink", default=None, help="下沉目标项目编号/目录")
     inbox_promote_p.add_argument("--agent", default="Agent", help="提升确认主体")
     inbox_promote_p.add_argument("--title", default=None, help="可选覆盖标题")
+    inbox_promote_p.add_argument("--tag", action="append", default=None, help="可选覆盖标签（如 --tag remotion,tts）")
+    inbox_promote_p.add_argument("--merge-into", default=None, help="并入已有 EXP 编号（如 EXP-046）")
 
     inbox_dismiss_p = inbox_sub.add_parser("dismiss", help="驳回/归档收件箱中的低价值或过期候选")
     inbox_dismiss_p.add_argument("inbox_id", help="收件箱编号，如 INBOX-001 或 001")
     inbox_dismiss_p.add_argument("--reason", default="", help="驳回或归档原因")
+
+    inbox_archive_p = inbox_sub.add_parser("archive", help="将已提升/已驳回的收件箱条目迁移至同目录归档文件")
+    inbox_archive_p.add_argument("--dry-run", action="store_true", help="仅预览将归档的条目，不修改文件")
 
     # --- project ---
     proj_parser = subparsers.add_parser("project", help="项目管理与 SOP 建项")
@@ -1971,6 +2657,11 @@ def main() -> None:
     proj_up_p.add_argument("--status", required=True, help="最新状态说明")
     proj_up_p.add_argument("--entry", default=None, help="接续入口路径")
 
+    proj_audit_p = proj_sub.add_parser("audit", help="只读审计项目磁盘占用、可重建缓存与完全重复大文件")
+    proj_audit_p.add_argument("project", nargs="?", default=None, help="项目编号或名称（省略则总览全工作空间项目体积）")
+    proj_audit_p.add_argument("--top", type=int, default=10, help="显示前 N 个最大项目或单文件（默认 10）")
+    proj_audit_p.add_argument("--min-dup-mb", type=float, default=5.0, help="重复大文件核验下限 MB（默认 5.0）")
+
     # --- handoff ---
     handoff_parser = subparsers.add_parser("handoff", help="多 Agent 交接记录管理")
     handoff_parser.add_argument("project", help="项目编号或名称")
@@ -1979,6 +2670,20 @@ def main() -> None:
     handoff_parser.add_argument("--done", required=True, help="已完成工作清单")
     handoff_parser.add_argument("--evidence", default="", help="关键证据路径或核验证明")
     handoff_parser.add_argument("--todo", default="", help="未完成与下一步计划")
+
+    # --- setup ---
+    setup_p = subparsers.add_parser("setup", help="生成或写入各 Agent 客户端（Claude/Codex/Cursor/Antigravity/DSH）接入配置")
+    setup_p.add_argument(
+        "--client",
+        choices=["all", "claude", "codex", "cursor", "antigravity", "dsh"],
+        default="all",
+        help="目标客户端（默认 all）",
+    )
+    setup_p.add_argument("--lang", choices=["zh", "en"], default=None, help="引导规则文本语言")
+    setup_p.add_argument("--workspace", default=None, help="指定工作空间路径（默认当前工作空间）")
+    setup_p.add_argument("--command", dest="command_mode", choices=["auto", "uvx", "pip"], default="auto", help="MCP 启动方式")
+    setup_p.add_argument("--write", action="store_true", help="显式写入配置文件（带 .bak 备份与幂等标记块）")
+    setup_p.add_argument("--home-dir", default=None, help="覆盖基准用户目录（默认 Path.home()）")
 
     # --- status, guard, doctor & commit ---
     status_p = subparsers.add_parser("status", help="查看活跃项目与工作区状态")
@@ -2032,14 +2737,18 @@ def main() -> None:
                 cmd_inbox_list(status_filter=args.status)
             elif args.inbox_command == "promote":
                 cmd_inbox_promote(
-                    inbox_id=args.inbox_id,
+                    inbox_ids=args.inbox_ids,
                     exp_type=args.type,
                     sink_proj=args.sink,
                     agent=args.agent,
                     title_override=args.title,
+                    raw_tags=args.tag,
+                    merge_into=args.merge_into,
                 )
             elif args.inbox_command == "dismiss":
                 cmd_inbox_dismiss(inbox_id=args.inbox_id, reason=args.reason)
+            elif args.inbox_command == "archive":
+                cmd_inbox_archive(dry_run=args.dry_run)
             else:
                 inbox_parser.print_help()
         elif args.command == "project":
@@ -2049,8 +2758,19 @@ def main() -> None:
                 cmd_project_new(args.name, args.owner)
             elif args.proj_command == "update":
                 cmd_project_update(args.project, args.status, args.entry)
+            elif args.proj_command == "audit":
+                cmd_project_audit(proj_key=args.project, top=args.top, min_dup_mb=args.min_dup_mb)
             else:
                 proj_parser.print_help()
+        elif args.command == "setup":
+            cmd_setup(
+                client=args.client,
+                lang=args.lang,
+                workspace=args.workspace,
+                command_mode=args.command_mode,
+                write=args.write,
+                home_dir=args.home_dir,
+            )
         elif args.command == "handoff":
             cmd_handoff_record(
                 proj_key=args.project,

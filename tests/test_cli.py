@@ -786,6 +786,187 @@ class WorkspaceCliTest(unittest.TestCase):
         self.assertEqual(len(other_thread_error), 1)
         self.assertIsInstance(other_thread_error[0], TimeoutError)
 
+    def test_tag_normalization_and_ascii_lower_policy(self) -> None:
+        import json
+
+        ok_res = self.run_tool("exp", "add", "--title", "小写归一", "--tag", "Remotion,TTS")
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        log = (self.root / "全局复用与踩坑日志.md").read_text(encoding="utf-8")
+        self.assertIn("#remotion", log)
+        self.assertIn("#tts", log)
+        self.assertNotIn("#Remotion", log)
+
+        warn_res = self.run_tool("exp", "add", "--title", "兼容警告", "--tag", "短视频")
+        self.assertEqual(warn_res.returncode, 0, warn_res.stderr)
+        self.assertIn("[TAG WARN]", warn_res.stderr)
+
+        (self.root / "workspace.config.json").write_text(
+            json.dumps({"lang": "zh", "governance": {"tag_policy": "ascii-lower"}}),
+            encoding="utf-8",
+        )
+        blocked = self.run_tool("exp", "add", "--title", "严格拒绝", "--tag", "短视频")
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("ascii-lower", blocked.stderr)
+
+        passed = self.run_tool("exp", "add", "--title", "严格通过", "--tag", "Short-Video,CI")
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertIn("#short-video", passed.stdout)
+
+    def test_inbox_promote_merge_sink_and_archive(self) -> None:
+        self.run_tool("project", "new", "视频管线", "--owner", "codex")
+        self.run_tool("inbox", "add", "--title", "配方一", "--source", "codex", "--tag", "Remotion", "--solution", "方案一")
+        self.run_tool("inbox", "add", "--title", "配方二", "--source", "claude", "--tag", "TTS", "--solution", "方案二")
+        self.run_tool("inbox", "add", "--title", "配方三", "--source", "antigravity", "--tag", "Script", "--solution", "方案三")
+        self.run_tool("inbox", "add", "--title", "待审四", "--source", "codex", "--tag", "ci")
+
+        merged = self.run_tool(
+            "inbox", "promote", "001", "002",
+            "--tag", "remotion,tts",
+            "--sink", "001",
+            "--title", "短视频合成规范",
+            "--agent", "reviewer",
+        )
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertIn("EXP-001", merged.stdout)
+
+        proj = next(p for p in self.root.iterdir() if p.is_dir() and p.name.startswith("Project_001"))
+        sink_doc = proj / "docs" / "踩坑与复用经验.md"
+        self.assertTrue(sink_doc.is_file())
+        sink_text = sink_doc.read_text(encoding="utf-8")
+        self.assertIn("INBOX-001", sink_text)
+        self.assertIn("INBOX-002", sink_text)
+
+        into = self.run_tool(
+            "inbox", "promote", "003",
+            "--merge-into", "EXP-001",
+            "--tag", "script",
+            "--agent", "reviewer",
+        )
+        self.assertEqual(into.returncode, 0, into.stderr)
+        self.assertIn("并入已有经验: EXP-001", into.stdout)
+
+        dry = self.run_tool("inbox", "archive", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("可归档 3 条", dry.stdout)
+
+        arc = self.run_tool("inbox", "archive")
+        self.assertEqual(arc.returncode, 0, arc.stderr)
+        self.assertIn("已归档 3 条", arc.stdout)
+
+        inbox_now = (self.root / "记忆收件箱.md").read_text(encoding="utf-8")
+        self.assertNotIn("INBOX-001", inbox_now)
+        self.assertIn("INBOX-004", inbox_now)
+        arc_file = self.root / "记忆收件箱_归档.md"
+        self.assertTrue(arc_file.is_file())
+        self.assertIn("INBOX-003", arc_file.read_text(encoding="utf-8"))
+
+        next_add = self.run_tool("inbox", "add", "--title", "新候选五", "--source", "codex")
+        self.assertEqual(next_add.returncode, 0, next_add.stderr)
+        self.assertIn("INBOX-005", next_add.stdout)
+
+    def test_status_ignores_closed_rows_and_doctor_enhanced_checks(self) -> None:
+        import json
+
+        (self.root / "Project_001_Done").mkdir()
+        (self.root / "Project_002_Active").mkdir()
+        (self.root / "Project_002_Active" / "00_%E9%A1%B9%E7%9B%AE%E8%AF%B4%E6%98%8E").mkdir()
+        (self.root / "项目索引.md").write_text("# 索引\n\n- Project_001_Done\n", encoding="utf-8")
+        (self.root / "workspace.config.json").write_text(
+            json.dumps(
+                {
+                    "lang": "zh",
+                    "files": {
+                        "agents": "AGENTS.md",
+                        "board": "全局工作台.md",
+                        "log": "全局复用与踩坑日志.md",
+                        "sop": "新项目创建SOP.md",
+                        "inbox": "记忆收件箱.md",
+                        "index": "项目索引.md",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        board_text = BOARD + (
+            "| 001 | Project_001_Done | 2026-12-09 全部完结：已完成部署（待确认是否归档） | `README.md` |\n"
+            "| 002 | Project_002_Active | 2026-12-11 已交付验收，待用户审片 | `README.md` |\n"
+        )
+        (self.root / "全局工作台.md").write_text(board_text, encoding="utf-8")
+        self.run_tool("exp", "add", "--title", "带中文标签", "--tag", "中文标签")
+
+        st = self.run_tool("status")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertNotIn("Project_001_Done", st.stdout)
+        self.assertIn("Project_002_Active", st.stdout)
+
+        doc = self.run_tool("doctor")
+        self.assertEqual(doc.returncode, 0, doc.stdout)
+        self.assertIn("非全小写英文标签", doc.stdout)
+        self.assertIn("Project_002_Active", doc.stdout)
+        self.assertIn("URL 编码异常子目录", doc.stdout)
+
+    def test_project_audit_readonly_and_duplicates(self) -> None:
+        self.run_tool("project", "new", "磁盘审计", "--owner", "codex")
+        proj = next(p for p in self.root.iterdir() if p.is_dir() and p.name.startswith("Project_001"))
+        cache_dir = proj / "output" / "node_modules" / "pkg"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "bundle.bin").write_bytes(b"C" * (2 * 1024 * 1024))
+
+        dup_payload = b"D" * (2 * 1024 * 1024)
+        f1 = proj / "docs" / "copy1.bin"
+        f2 = proj / "tmp" / "copy2.bin"
+        f1.write_bytes(dup_payload)
+        f2.write_bytes(dup_payload)
+
+        overview = self.run_tool("project", "audit")
+        self.assertEqual(overview.returncode, 0, overview.stderr)
+        self.assertIn("Project_001_磁盘审计", overview.stdout)
+
+        detail = self.run_tool("project", "audit", "001", "--min-dup-mb", "1.0")
+        self.assertEqual(detail.returncode, 0, detail.stderr)
+        self.assertIn("node_modules", detail.stdout)
+        self.assertIn("docs/copy1.bin", detail.stdout)
+        self.assertIn("tmp/copy2.bin", detail.stdout)
+        self.assertTrue(f1.is_file() and f2.is_file() and (cache_dir / "bundle.bin").is_file())
+
+    def test_setup_preview_and_safe_write(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            home = Path(fake_home)
+            preview = self.run_tool("setup", "--client", "all", "--home-dir", str(home))
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            self.assertIn("PREVIEW", preview.stdout)
+            self.assertFalse((home / ".codex" / "AGENTS.md").exists())
+
+            codex_file = home / ".codex" / "AGENTS.md"
+            codex_file.parent.mkdir(parents=True)
+            codex_file.write_text("# Custom Codex Rules\n", encoding="utf-8")
+
+            cursor_file = home / ".cursor" / "mcp.json"
+            cursor_file.parent.mkdir(parents=True)
+            cursor_file.write_text(json.dumps({"mcpServers": {"other": {"command": "echo"}}}), encoding="utf-8")
+
+            w1 = self.run_tool("setup", "--client", "codex", "--command", "pip", "--write", "--home-dir", str(home))
+            self.assertEqual(w1.returncode, 0, w1.stderr)
+            self.assertTrue((home / ".codex" / "AGENTS.md.bak").is_file())
+            text1 = codex_file.read_text(encoding="utf-8")
+            self.assertIn("# Custom Codex Rules", text1)
+            self.assertEqual(text1.count("<!-- agent-shared-workspace:start -->"), 1)
+
+            w2 = self.run_tool("setup", "--client", "codex", "--command", "pip", "--write", "--home-dir", str(home))
+            self.assertEqual(w2.returncode, 0, w2.stderr)
+            self.assertEqual(codex_file.read_text(encoding="utf-8").count("<!-- agent-shared-workspace:start -->"), 1)
+
+            wc = self.run_tool("setup", "--client", "cursor", "--command", "uvx", "--write", "--home-dir", str(home))
+            self.assertEqual(wc.returncode, 0, wc.stderr)
+            self.assertTrue((home / ".cursor" / "mcp.json.bak").is_file())
+            mcp_data = json.loads(cursor_file.read_text(encoding="utf-8"))
+            self.assertIn("other", mcp_data["mcpServers"])
+            self.assertIn("agent-shared-workspace", mcp_data["mcpServers"])
+            self.assertEqual(mcp_data["mcpServers"]["agent-shared-workspace"]["command"], "uvx")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,8 +31,10 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | First time setting up a workspace | `init --lang zh` (or `init --lang en` for English filenames) |
 | Before debugging, adding a library, or changing config | `exp search "keyword"` or `exp search --tag <tag>`, then `exp get EXP-001` |
 | Staging an unconfirmed candidate lesson (two-stage governance) | `inbox add --title "..." --source "<agent>" --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..."` |
-| Reviewing staged inbox candidates (`promote` or `dismiss`) | `inbox list --status pending` (or `--status dismissed`), then `inbox promote INBOX-001` or `inbox dismiss INBOX-001 --reason "..."` |
-| Workspace health check (config, EXP consistency, backlog, Git) | `doctor` (or `doctor --strict`) |
+| Reviewing staged inbox candidates (`promote`, `dismiss`, or `archive`) | `inbox list --status pending` (or `--status dismissed`), `inbox promote INBOX-001 INBOX-002 --tag "t1,t2"`, `inbox dismiss INBOX-003 --reason "..."`, or `inbox archive` |
+| Read-only project disk, cache & duplicate large-file audit | `project audit` (overview) or `project audit <id>` |
+| Workspace health check (config, EXP consistency, tags, bloat, index sync, Git) | `doctor` (or `doctor --strict`) |
+| Preview or write client MCP/rule configs | `setup --client all` (preview) or `setup --client codex --write` |
 | After verifying a confirmed fix or reusable pattern directly | `exp add --title "..." --tag "t1,t2" --phenomenon "..." --cause "..." --solution "..." --criteria "..."` |
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
 | Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
@@ -42,9 +44,10 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 ## Operating Rules
 
 1. Always read/write shared memory through `workspace_tool.py` so cross-process locking (`msvcrt`/`fcntl`) prevents concurrent Markdown corruption and ID collisions.
-2. Prefer `inbox add` for unconfirmed findings and `inbox promote` after review; prefer `exp update` over creating duplicate entries for the same root cause.
-3. Supports both compact (`Project_XXX_`) and configurable five-folder (`ProjectXXX_`) layouts via `workspace.config.json`.
+2. Prefer `inbox add` for unconfirmed findings and `inbox promote` (supports multi-ID condensation, `--tag` override, and `--merge-into EXP-XXX`) after review; use `inbox archive` to keep the inbox lean; prefer `exp update` over creating duplicate entries for the same root cause.
+3. Supports both compact (`Project_XXX_`) and configurable five-folder (`ProjectXXX_`) layouts, plus `governance.tag_policy` (`normalize` or `ascii-lower`) via `workspace.config.json`.
 4. For project-specific troubleshooting details, pass `--sink <project-id>` to keep the global index compact.
+5. `project audit` is strictly read-only — it never deletes caches or duplicates automatically.
 5. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
 6. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
 
@@ -62,9 +65,13 @@ python scripts/workspace_tool.py exp update EXP-001 --note "Verified on Ubuntu 2
 python scripts/workspace_tool.py inbox add --title "Candidate pitfall" --source "antigravity" --tag "windows" --solution "..."
 python scripts/workspace_tool.py inbox list --status pending
 python scripts/workspace_tool.py inbox promote INBOX-001 --agent "user"
-python scripts/workspace_tool.py inbox dismiss INBOX-002 --reason "one-off"
+python scripts/workspace_tool.py inbox promote INBOX-002 INBOX-003 --tag "remotion,tts" --sink 001 --agent "user"
+python scripts/workspace_tool.py inbox dismiss INBOX-004 --reason "one-off"
+python scripts/workspace_tool.py inbox archive --dry-run
 python scripts/workspace_tool.py doctor
 python scripts/workspace_tool.py project new "ApiGateway" --owner "codex"
+python scripts/workspace_tool.py project audit 001
+python scripts/workspace_tool.py setup --client all
 python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
 python scripts/workspace_tool.py guard
 python scripts/workspace_tool.py commit -m "docs: record EXP-001 and P001 handoff"

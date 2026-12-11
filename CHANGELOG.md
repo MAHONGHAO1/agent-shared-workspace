@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Governance-closed `inbox`**: `inbox promote` now accepts multiple `INBOX-XXX` IDs, `--tag` override, and `--merge-into EXP-XXX` (including multi-item condensation + `--sink` full-recipe sinking). Added `inbox archive [--dry-run]` to move processed entries to a sibling archive Markdown while preserving ID sequence numbers (`inbox_archive` MCP tool included).
+- **Tag normalization & policy gate**: `parse_tags` now always normalizes tags to lowercase; added configurable `governance.tag_policy` (`normalize` warns on non-ASCII tags; `ascii-lower` blocks them at write time).
+- **Read-only disk audit (`project audit`)**: `agent-workspace project audit [id] [--top N] [--min-dup-mb M]` (and MCP `project_audit`) reports top project footprints, rebuildable caches (`node_modules`, `.venv`, `.remotion`, `__pycache__`, etc.), and SHA-256 exact duplicate large files without modifying files.
+- **External onboarding wizard (`setup`)**: `agent-workspace setup` (and read-only MCP `workspace_setup`) previews ready-to-paste MCP JSON and thin entry snippets for Claude Code, Codex, Cursor, Antigravity, and DeepSeek Harness, with opt-in `--write` backup + marker-block idempotency.
+
+### Improved
+- **Smarter `status` & deeper `doctor`**: `status` inspects the status column accurately so closed rows with notes containing `"待"` are not misclassified as active; `doctor` additionally checks non-standard tags, `GLOBAL_LOG` size thresholds, processed inbox archive buildup, project index sync, and URL-encoded (`%XX`) project subdirectories.
+
 ## [0.2.1] - 2026-12-06
 
 ### Added
