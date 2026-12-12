@@ -1,88 +1,64 @@
+<!-- Copywriting note: Keep plain human voice, clear comparison vs AGENTS.md/vector DB, and honest boundaries. Avoid terminology walls at top. -->
 # Agent Shared Workspace
+
+**When you run multiple coding agents on the same projects, stop letting all of them step on the exact same bug three times.**
+
+[简体中文（默认）](README.md) | **English**
 
 [![Tests](https://github.com/MAHONGHAO1/agent-shared-workspace/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/agent-shared-workspace/actions/workflows/tests.yml)
 [![PyPI version](https://img.shields.io/pypi/v/agent-shared-workspace.svg)](https://pypi.org/project/agent-shared-workspace/)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Interactive Showcase](https://img.shields.io/badge/interactive-mahonghao1.github.io%2Fworkspace-c43c1c.svg)](https://mahonghao1.github.io/workspace/)
 
-[中文](README.md) | **English**
+I built `agent-shared-workspace` (`v0.4.0`, Python stdlib only, zero external dependencies) while juggling Codex, Claude Code, Antigravity, and DeepSeek Harness across the same local projects.
 
-**A dependency-free shared memory hub for multiple coding agents: plain-text Markdown SSOT + concurrency-safe CLI + Git versioning.**
-
-> **Status: Beta (`v0.4.0`).** Zero-dependency local shared memory hardened across Windows and Linux (atomic writes, cross-process file locking, dual Human/Agent views, zero-cache BM25 + bilingual synonym ranking, `pre-commit` red-line guard, Claude Code hook onboarding, and binary UTF-8 dual-framing MCP with Tools/Resources/Prompts). Built for single-machine multi-agent workflows, not multi-tenant cloud sync — see "When Not to Use" below.
+Want to see how concurrent file locking, pitfall recall, and two-stage inbox promotion work before installing? Try the [interactive showcase](https://mahonghao1.github.io/workspace/) right in your browser.
 
 ---
 
-## Why This Exists
+## 1. Why plain `AGENTS.md` and vector DBs both fall short
 
-If you run Codex, Claude Code, DeepSeek Harness, Antigravity, or other coding agents on the same codebase, each agent keeps its own isolated memory:
+Once you use three or four coding agents on the same machine, the same four annoyances show up fast:
 
-- Three agents hit the exact same bug three times.
-- Yesterday's root-cause analysis disappears in today's session.
-- Passing current project status between agents turns into repetitive copy-pasting.
-- Vector-DB memory feels like a black box: hard to inspect, hard to edit, and easy to pollute silently.
+- Codex hits an environment bug yesterday; Claude Code walks straight into the same bug today.
+- Handing off current progress to the next agent turns into copy-pasting long chat logs.
+- Letting multiple agents edit one shared Markdown file in parallel causes ID collisions and torn edits.
+- Dropping a vector database on top feels like a black box: you cannot see why a stale chunk came back, editing one sentence means re-indexing, and unverified agent notes quietly pollute retrieval.
 
-This tool takes a simpler route: **shared memory lives in plain Markdown files inside a local workspace, every agent reads/writes through one stdlib-only CLI guarded by a cross-process file lock, and Git handles history and rollback.**
+This project takes the boring, transparent path: **memory is just a few plain Markdown files you can read and edit directly, every agent talks through one zero-dependency CLI/MCP guarded by a cross-process file lock, and Git handles history and rollback.**
 
-## When Not to Use
+| Approach | Plain `AGENTS.md` | Vector DB / Cloud RAG | **agent-shared-workspace (MIT)** |
+| :--- | :--- | :--- | :--- |
+| **Readable & editable by humans** | Yes, until it bloats | Opaque retrieved chunks | **Plain Markdown + Git diff & revert** |
+| **Safe for concurrent agents** | No lock; ID collisions | Separate server | **`.workspace.lock` (`msvcrt` on Win / `fcntl` on Unix)** |
+| **Prevents memory pollution** | Honor system | Silent auto-ingest | **Two-stage `inbox` → human confirms → `promote` to `EXP`** |
+| **Cold-start token cost** | Pastes whole doc | Extra embedding stack | **`brief` trimmed packet + zero-cache in-memory BM25** |
+| **Runtime dependencies** | 0 | Vector DB + embeddings | **Python 3.9+ stdlib only (0 deps)** |
 
-- You run a single agent and a plain `AGENTS.md` already works.
-- You need cross-machine sync, permissions, or audit logs; use a server or database.
-- You want semantic recall rather than human-readable, diffable text.
+---
 
-Compared with a plain `AGENTS.md`, this adds a cross-process lock, tagged experience search, project registration, and handoff records. If you only need a static instruction file, you do not need it.
+## 2. Four practical things `v0.4.0` gives you
 
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Agents["Multiple Coding Agents (Thin Entry Pointers / Skill)"]
-        A1["Codex\n~/.codex/AGENTS.md"]
-        A2["Claude Code\n~/.claude/CLAUDE.md"]
-        A3["DeepSeek Harness\n~/.dsh/AGENTS.md"]
-        A4["Antigravity\n.agents/skills/"]
-    end
-
-    subgraph CLI["Unified Memory CLI (Python Stdlib Only)"]
-        TOOL["workspace_tool.py\ninit · exp · project · handoff · guard · commit"]
-        LOCK[".workspace.lock\nmsvcrt / fcntl exclusive lock"]
-        TOOL --- LOCK
-    end
-
-    subgraph SSOT["Plain-Text Single Source of Truth + Git"]
-        M1["AGENTS.md / NEW_PROJECT_SOP.md"]
-        M2["WORKSPACE.md"]
-        M3["EXPERIENCES.md"]
-        M4["Project_XXX/docs/当前状态与交接.md"]
-        GIT[("Local Git\nAuditable · Reversible")]
-    end
-
-    A1 & A2 & A3 & A4 --> TOOL
-    TOOL --> M1 & M2 & M3 & M4
-    M1 & M2 & M3 & M4 --> GIT
-```
-
-## Real CLI Output
+1. **Zero-collision concurrent writes:** Every mutating command (`init`, `exp`, `inbox`, `project`, `handoff`, `commit`) acquires `.workspace.lock` (reentrant in-process, exclusive cross-process). Verified with an 8-process parallel stress test on Windows and Linux.
+2. **Two-stage anti-pollution inbox (`inbox → promote`):** Unverified lessons land in `INBOX.md` (`INBOX-XXX`) first. Once you verify them, promote them atomically into formal `EXP-XXX` entries (or merge into an existing one, sink project-specific details, or `dismiss` noise).
+3. **Dual Human/Agent views + zero-cache BM25:** `digest` writes a clean domain-grouped overview for humans; `brief` produces a token-budgeted, privacy-filtered cold-start packet for agents (never reading private profile files). Built-in in-memory BM25 with bilingual CN/EN synonyms powers `exp search` and `exp recommend`.
+4. **One-line wiring across 4 channels + `pre-commit` red-line guard:** `setup --hooks` previews (and safely writes with `.bak` backup) configs for Claude Code, Codex, Cursor, Antigravity, and DeepSeek Harness; `hook install` blocks only corrupted EXP formatting, bad tags, or accidental secret leaks.
 
 ![Real CLI Demo](docs/assets/cli-demo.png)
 
-## One-Line Install (4 Distribution Channels)
+---
 
-### 1. Agent Skill (`skills.sh` / Codex / Claude Code / Antigravity / Cursor)
+## 3. Install (4 ways)
+
+### 1. CLI (recommended)
 ```bash
-npx skills add MAHONGHAO1/agent-shared-workspace
-```
-Ships with a self-contained stdlib `scripts/workspace_tool.py` inside the skill folder.
-
-### 2. Claude Code Plugin (Skill + MCP Server)
-```text
-/plugin marketplace add MAHONGHAO1/agent-shared-workspace
-/plugin install agent-shared-workspace
+uv tool install agent-shared-workspace   # or pip install agent-shared-workspace
+agent-workspace --help
 ```
 
-### 3. MCP Server (Zero Dependencies — Cursor / Claude Desktop / Antigravity)
-No git clone required — run directly via `uvx`:
+### 2. MCP Server (zero dependencies — Cursor / Claude Desktop / Antigravity)
 ```json
 {
   "mcpServers": {
@@ -96,135 +72,85 @@ No git clone required — run directly via `uvx`:
   }
 }
 ```
-> Or install globally via `pip install agent-shared-workspace` to expose `agent-workspace` (CLI) and `agent-workspace-mcp` (MCP stdio server).
 
-### 4. DeepSeek Harness Plugin Bundle
-Ready-to-publish DSH bundle lives in [`integrations/deepseek-harness/`](integrations/deepseek-harness/) (`dsh-agent-shared-workspace`, mounts the skill via `@deepseek-ai/dsh-skill-filesystem`).
-
-## Quick Start
-
-Runtime has zero third-party dependencies (Python 3.9+ stdlib). Install the CLI first:
-
+### 3. Agent Skill (`skills.sh` / Codex / Claude Code / Antigravity / Cursor)
 ```bash
-uv tool install agent-shared-workspace   # or pip install agent-shared-workspace
-agent-workspace --help
+npx skills add MAHONGHAO1/agent-shared-workspace
 ```
 
-Then, in your workspace directory:
+### 4. Claude Code Plugin / DeepSeek Harness Bundle
+- **Claude Code:** `/plugin marketplace add MAHONGHAO1/agent-shared-workspace` → `/plugin install agent-shared-workspace`
+- **DeepSeek Harness:** ready-to-use bundle in [`integrations/deepseek-harness/`](integrations/deepseek-harness/) (`dsh-agent-shared-workspace`)
+
+---
+
+## 4. 30-second quick start
 
 ```bash
-# 1. Point to your workspace directory (defaults to cwd if unset)
 export AGENT_WORKSPACE_ROOT=~/agent-workspace
-# Windows PowerShell: $env:AGENT_WORKSPACE_ROOT="D:\agent-workspace"
-
-# 2. Initialize skeleton files, workspace.config.json, .gitignore, and Git
 agent-workspace init --lang en
-
-# 3. Create and register a project by SOP
 agent-workspace project new "ApiGateway" --owner codex
 
-# 4. Record a tagged pitfall/experience
-agent-workspace exp add \
-  --title "Non-root container fails with EACCES on bind mount" \
-  --tag "docker,linux" \
-  --phenomenon "Container process gets Permission denied writing to mounted volume" \
-  --cause "Host directory is owned by root while container runs as uid 10001" \
-  --solution "Set user: in compose or chown in entrypoint" \
-  --criteria "Container successfully writes a 1 KB test file" \
-  --agent "claude-code"
+# Stage a lesson in inbox, then promote after reviewing
+agent-workspace inbox add --title "Non-root container fails with EACCES on bind mount" --tag "docker,linux" --source "claude-code"
+agent-workspace inbox promote INBOX-001
 
-# 5. Search by keyword and/or tag
-agent-workspace exp search --tag docker
-agent-workspace exp search "EACCES" --tag linux
-agent-workspace exp get EXP-001
+# Next agent: search pitfalls or pull a trimmed cold-start brief
+agent-workspace exp search "EACCES" --tag docker
+agent-workspace brief --project 001 --budget 2000
 
-# 6. Record a structured handoff (syncs handoff doc, project README, and board)
-agent-workspace handoff 001 --agent "codex" \
-  --status "Rate limiter verified" \
-  --done "Implemented token bucket and 12 unit tests" \
-  --evidence "tests/test_ratelimit.py 12/12" \
-  --todo "Canary rollout"
-
-# 7. Check for uncommitted changes and commit
+# Wrap up with structured handoff + guard + local Git commit
+agent-workspace handoff 001 --agent "codex" --status "Rate limiter verified" --done "Token bucket + 12 tests" --evidence "pytest 12/12" --todo "Canary rollout"
 agent-workspace guard
 agent-workspace commit -m "docs: initialize workspace and log EXP-001"
 ```
 
-> To try it from a clone without installing, replace `agent-workspace` with `python src/workspace_tool.py`. The skill and DSH copies of `scripts/workspace_tool.py` are generated by `python scripts/sync_cli.py`; `--check` verifies they have not drifted.
-
-## Commands
+<details>
+<summary>Expand: Full 24-command reference & agent entry-file table</summary>
 
 | Command | Purpose |
-| --- | --- |
-| `--version` | Print the CLI version |
+| :--- | :--- |
+| `--version` | Print CLI version |
 | `init [--lang zh\|en] [--no-git]` | Idempotently scaffold docs, `workspace.config.json`, `.gitignore`, and Git |
-| `brief [--project id] [--budget 3000] [--json]` | **Agent View**: single-hop privacy-safe cold-start brief (preferences + active projects + target handoff + relevant EXPs; excludes private profile docs) |
-| `digest [--write] [--days 7] [--json]` | **Human View**: clean domain-grouped pitfall map & workspace overview (`WORKSPACE_OVERVIEW.md` / `工作空间可读总览.md`) |
-| `status [--guard] [--json]` | Show active projects and Git status; `--guard` exits with code 1 if dirty |
-| `guard [--warn-only]` | Lightweight dirty-tree check (exit 0 when clean, exit 1 when dirty; `--warn-only` always exits 0) |
-| `hook install\|uninstall\|status [--force]` | Install, uninstall, or inspect repo-local `.git/hooks/pre-commit` red-line guard (blocks EXP corruption, tag violations, or secrets only) |
-| `check-staged [--json]` | Lock-free read-only staged check invoked by `pre-commit` hook |
-| `doctor [--strict] [--json]` | Read-only health check for config, core docs, EXP consistency, tag hygiene, log bloat, inbox backlog/archive, index sync, malformed subdirs, and `.workspace.lock` guard |
-| `exp search [query] [--tag t] [--list-tags] [--json]` | Zero-cache in-memory BM25 + bilingual tokenizer + CN/EN synonym search, or list all tags with counts |
-| `exp recommend [--project id] [--query "..."] [--top 5] [--json]` | Recommend top relevant historical EXPs using project context (spec + latest handoff) and/or query |
-| `exp get EXP-001 [--json]` | Inspect index metadata and full entry body (or sink path) |
-| `exp add --title ... [--tag a,b] [--sink 001]` | Append a new experience with clean human-readable title (tags stored in body `- Tags:` / `- 标签：`) |
-| `exp update EXP-001 --note ...` | Append new evidence to an existing experience instead of duplicating |
-| `inbox add --title ... [--source ...] [--tag ...]` | Stage an unconfirmed candidate lesson in `INBOX.md` / `记忆收件箱.md` (`INBOX-XXX`) |
-| `inbox list [--status pending\|promoted\|dismissed\|all] [--json]` | List staged inbox candidates filtered by status |
-| `inbox promote <INBOX-ID...> [--tag ...] [--merge-into EXP-XXX] [--sink ...]` | Atomically promote one or more confirmed inbox items into a formal `EXP-XXX` (or merge into an existing one) |
-| `inbox dismiss <INBOX-ID> [--reason ...]` | Dismiss a low-value or obsolete inbox item while keeping audit trail |
-| `inbox archive [--dry-run]` | Move promoted/dismissed entries into a sibling archive file while reserving ID numbers |
-| `project list [--json]` | List all `Project_XXX_*` and `ProjectXXX_*` directories and highest ID |
-| `project new <name> --owner <agent>` | Create a project directory (supports `compact` or `five_folders` layout), initialize docs, and register it |
-| `project update <id> --status ...` | Sync status to both project metadata and workspace board |
-| `project audit [id] [--top 10] [--min-dup-mb 5] [--json]` | Read-only disk audit: report project sizes, rebuildable caches, and SHA-256 duplicate large files |
-| `handoff <id> --agent ... --status ... --done ...` | Append a handoff record and atomically update project metadata and board |
-| `setup [--client all\|claude\|codex\|cursor\|antigravity\|dsh] [--hooks] [--write]` | Onboarding wizard: previews MCP JSON, thin snippets, and Claude Code `SessionStart`/`Stop` hooks; `--write` updates configs idempotently with `.bak` backup |
-| `commit -m <message>` | Stage and commit workspace changes (automatically excludes `.workspace.lock`) |
+| `brief [--project id] [--budget 3000] [--json]` | **Agent View:** privacy-safe trimmed cold-start brief |
+| `digest [--write] [--days 7] [--json]` | **Human View:** clean domain-grouped workspace overview |
+| `status [--guard] [--json]` | Show active projects & Git status (`--guard` exits 1 if dirty) |
+| `guard [--warn-only]` | Lightweight uncommitted-changes check |
+| `hook install\|uninstall\|status [--force]` | Manage local `.git/hooks/pre-commit` red-line guard |
+| `check-staged [--json]` | Lock-free staged check invoked by `pre-commit` |
+| `doctor [--strict] [--json]` | Full read-only health check (config, EXP consistency, tags, log size, inbox archive, lock ignore) |
+| `exp search [query] [--tag t] [--list-tags] [--json]` | Zero-cache in-memory BM25 + bilingual synonym search |
+| `exp recommend [--project id] [--query "..."] [--top 5] [--json]` | Recommend relevant historical EXPs for a project or query |
+| `exp get EXP-001 [--json]` | Inspect full index & body of one experience |
+| `exp add --title ... [--tag a,b] [--sink 001]` | Append a formal experience with clean human title |
+| `exp update EXP-001 --note ...` | Append new evidence to an existing experience |
+| `inbox add/list/promote/dismiss/archive` | Full two-stage memory inbox lifecycle |
+| `project list/new/update/audit` | Register projects (`compact` or `five_folders`) & run read-only disk/duplicate audit |
+| `handoff <id> --agent ... --status ... --done ...` | Atomically write structured handoff and sync board |
+| `setup [--client ...] [--hooks] [--write]` | Preview or safely write MCP JSON, snippets, and Claude Code hooks (with `.bak`) |
+| `commit -m <message>` | Stage and commit workspace changes (auto-excludes `.workspace.lock`) |
 
-## Built-in Safeguards
+Keep agent entry files thin (only trigger rules from [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md)): Codex (`~/.codex/AGENTS.md`), Claude Code (`~/.claude/CLAUDE.md`), DeepSeek Harness (`~/.dsh/AGENTS.md`), Antigravity (`~/.gemini/config/GEMINI.md` or `.agents/skills/shared-workspace/SKILL.md`), WorkBuddy (`~/.workbuddy/MEMORY.md`).
 
-- **Cross-process Reentrant File Lock**: All write commands (`init`, `exp`, `inbox`, `project`, `handoff`, `commit`) acquire `.workspace.lock` using `msvcrt.locking` on Windows and `fcntl.flock` on Linux/macOS. Concurrent agents serialize cleanly with zero ID collisions or torn Markdown. Timeout defaults to 10s (`AGENT_WORKSPACE_LOCK_TIMEOUT` to override).
-- **Two-stage Memory Inbox, Archive & Health Check (`inbox` + `doctor`)**: Agents stage unconfirmed findings via `inbox add`, review and promote (`inbox promote`, supporting multi-ID condensation, `--tag` override, and `--merge-into`), dismiss (`inbox dismiss`), and run `inbox archive` to keep the active inbox lean. Tags normalize to lowercase automatically (set `governance.tag_policy: "ascii-lower"` in `workspace.config.json` to enforce strict ASCII lowercase tags). `doctor` catches index drift, tag issues, log bloat, missing project index entries, and lock ignore gaps.
-- **Configurable Layout (`workspace.config.json`)**: Customize filenames (`files.inbox`, `files.index`, etc.) and project structure (`project.prefix`, `project.layout: "compact" | "five_folders"`, `handoff_relpath`, `sink_relpath`).
-- **Dirty-Tree Guard**: `guard` and `status --guard` return exit code `1` whenever uncommitted edits remain, suitable for shell hooks or end-of-session checks.
+</details>
 
-## Wiring Into Your Agents
+---
 
-Copy the short snippets from [`examples/AGENTS-snippet.md`](examples/AGENTS-snippet.md) into each agent's native instruction file (or attach `agent-workspace-mcp`):
+## 5. When not to use it
 
-| Agent | Entry File |
-| --- | --- |
-| Codex | `~/.codex/AGENTS.md` |
-| Claude Code | `~/.claude/CLAUDE.md` |
-| DeepSeek Harness | `~/.dsh/AGENTS.md` |
-| Antigravity | `~/.gemini/config/GEMINI.md` or `<workspace>/.agents/skills/shared-workspace/SKILL.md` |
-| WorkBuddy | `~/.workbuddy/MEMORY.md` + `~/.workbuddy/mcp.json` |
+- **You only use one agent** and a plain `AGENTS.md` already feels effortless.
+- **You need multi-machine live sync, user permissions, or enterprise audit logs:** use a real server or database (this tool is local-first; sync across machines via Git).
+- **You need fuzzy semantic retrieval over tens of thousands of documents:** this uses BM25 + synonyms + tags + IDs, tuned for dozens to hundreds of sharp engineering lessons.
 
-Keep agent entry files thin (commands & triggers only). Do not paste full workspace docs into every system prompt.
+---
 
-## Why Not a Vector Database?
-
-| Aspect | Vector RAG | This Approach |
-| --- | --- | --- |
-| Readability | Retrieved chunks, opaque ranking | Plain Markdown humans read and edit directly |
-| Correctability | Requires re-embedding / re-indexing | Edit a paragraph or run `exp update` |
-| Versioning | Separate snapshot tooling | Native Git diff, blame, and revert |
-| Dependencies | Vector store + embedding service | Python stdlib only |
-| Failure mode | Silently retrieves irrelevant memory | Explicit miss — visible and debuggable |
-
-Trade-off: keyword, tag, and ID lookup only (no semantic similarity). Ideal for solo developers or small teams managing dozens to hundreds of verified lessons across multiple local agents.
-
-## Tests & CI
+## 6. Tests & CI
 
 ```bash
 python -m unittest discover -s tests -v
 cd integrations/deepseek-harness && npm run check
 ```
 
-**47 Python unittest end-to-end tests + 4 Node.js DSH bundle checks** run in isolated temp directories on both **Ubuntu** and **Windows** in GitHub Actions, including an **8-process concurrent write stress test**, **lock-timeout verification**, **dual-view `digest`/`brief` + privacy boundary checks**, **zero-cache BM25 + bilingual synonym search & `exp recommend` checks**, **Git `pre-commit` red-line guard & Claude Code hook safe-merge checks**, **unified `--json` output checks**, **two-stage inbox + archive + `tag_policy` checks**, **read-only `project audit` (cache + SHA-256 duplicates)**, **`setup` preview/backup-write checks**, **`doctor` health checks**, and a full **MCP stdio JSON-RPC lifecycle test** (`tools`, `resources`, `prompts` over both NDJSON and `Content-Length` framing).
+**47 Python end-to-end tests + 4 Node.js DSH checks** run on both **Ubuntu** and **Windows** in GitHub Actions (isolated temp directories), including an 8-process concurrent write stress test, lock timeout checks, dual-view privacy checks, BM25 ranking tests, `pre-commit` guard tests, and full MCP stdio JSON-RPC framing tests.
 
-## License
-
-[MIT](LICENSE)
+[Interactive Showcase](https://mahonghao1.github.io/workspace/) · [简体中文 README](README.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
