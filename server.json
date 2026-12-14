@@ -6,12 +6,12 @@
     "url": "https://github.com/MAHONGHAO1/agent-shared-workspace",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "agent-shared-workspace",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "transport": {
         "type": "stdio"
       },

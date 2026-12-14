@@ -34,7 +34,7 @@ else:
 DEFAULT_WORKSPACE_ROOT: Path | None = None
 
 # Keep this in sync with pyproject.toml; tests/test_cli_copies.py checks it.
-CLI_VERSION = "0.4.0"
+CLI_VERSION = "0.4.1"
 
 
 def cli_version() -> str:
@@ -82,6 +82,7 @@ DEFAULT_PROJECT_CFG = {
     "layout": "compact",
     "handoff_relpath": "docs/当前状态与交接.md",
     "sink_relpath": "docs/踩坑与复用经验.md",
+    "handoff_mode": "auto",
 }
 
 DEFAULT_GOVERNANCE_CFG = {
@@ -168,6 +169,9 @@ def load_workspace_config(root: Path) -> tuple[str, dict[str, str], dict[str, st
                     val = raw_proj.get(key)
                     if isinstance(val, str) and val.strip():
                         project_cfg[key] = val.strip()
+                raw_hmode = raw_proj.get("handoff_mode")
+                if isinstance(raw_hmode, str) and raw_hmode.strip().lower() in ("auto", "compact", "append"):
+                    project_cfg["handoff_mode"] = raw_hmode.strip().lower()
             return lang, files, project_cfg
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             _warn_stderr(f"警告: 配置文件 {cfg_path} 解析失败（{exc}），已回退默认配置。")
@@ -837,6 +841,104 @@ def get_max_exp_id() -> int:
     return max_id
 
 
+def _parse_exp_log_index(log_text: str) -> dict[str, Any]:
+    """Parse single-table or dual-table (Active + Anchor) EXP index without matching body tables."""
+    index_match = re.search(
+        r"^##\s*(?:经验索引|Experience Index)[^\n]*\n(.*?)(?=^##\s+|\Z)",
+        log_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if index_match:
+        index_block = index_match.group(1)
+        has_index_section = True
+    else:
+        body_start = re.search(r"^###?\s+EXP-\d+\b", log_text, re.MULTILINE)
+        index_block = log_text[: body_start.start()] if body_start else log_text
+        has_index_section = False
+
+    active_match = re.search(
+        r"^###\s*(?:现行条目|Active Entries)[^\n]*\n(.*?)(?=^###\s+|\Z)",
+        index_block,
+        re.MULTILINE | re.DOTALL,
+    )
+    anchor_match = re.search(
+        r"^###\s*(?:已并入|Merged|Sunk|Anchors)[^\n]*\n(.*?)(?=^###\s+|\Z)",
+        index_block,
+        re.MULTILINE | re.DOTALL,
+    )
+
+    def _parse_table_rows(block: str, is_anchor: bool = False) -> list[dict[str, str]]:
+        rows: list[dict[str, str]] = []
+        for line in block.splitlines():
+            m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
+            if not m_row:
+                continue
+            eid = _normalize_exp_id(m_row.group(1))
+            parts = [p.strip() for p in line.split("|")]
+            # 5-column active row: ['', id, date, type, title, location, ''] (len >= 7)
+            # 4-column anchor row: ['', id, date, summary, location, ''] (len == 6)
+            if is_anchor and len(parts) < 7:
+                date_str = parts[2] if len(parts) > 2 else ""
+                exp_type = "锚点"
+                title_raw = parts[3] if len(parts) > 3 else ""
+                location = parts[4] if len(parts) > 4 else ""
+            else:
+                date_str = parts[2] if len(parts) > 2 else ""
+                exp_type = parts[3] if len(parts) > 3 else ""
+                title_raw = parts[4] if len(parts) > 4 else ""
+                location = parts[5] if len(parts) > 5 else ""
+            rows.append(
+                {
+                    "id": eid,
+                    "row": line,
+                    "date": date_str,
+                    "type": exp_type,
+                    "title_raw": title_raw,
+                    "location": location,
+                }
+            )
+        return rows
+
+    if active_match:
+        active_rows = _parse_table_rows(active_match.group(1), is_anchor=False)
+        anchor_rows = _parse_table_rows(anchor_match.group(1), is_anchor=True) if anchor_match else []
+    else:
+        active_rows = _parse_table_rows(index_block, is_anchor=False)
+        anchor_rows = []
+
+    m_cnt = re.search(
+        r"###\s*(?:现行条目（(\d+)\s*条）|Active Entries\s*\((\d+)\))",
+        index_block,
+    )
+    declared_count = int(m_cnt.group(1) or m_cnt.group(2)) if m_cnt else None
+    all_rows = active_rows + anchor_rows
+
+    seen_ids: set[str] = set()
+    dup_ids: set[str] = set()
+    for row in all_rows:
+        eid = row["id"]
+        if eid in seen_ids:
+            dup_ids.add(eid)
+        seen_ids.add(eid)
+
+    non_sunk_ids = [
+        row["id"]
+        for row in active_rows
+        if "下沉" not in row["location"] and "sunk" not in row["location"].lower()
+    ]
+
+    return {
+        "has_index_section": has_index_section,
+        "index_block": index_block,
+        "declared_count": declared_count,
+        "active_rows": active_rows,
+        "anchor_rows": anchor_rows,
+        "all_rows": all_rows,
+        "dup_ids": sorted(dup_ids),
+        "non_sunk_ids": non_sunk_ids,
+    }
+
+
 def _load_exp_entries() -> list[dict[str, Any]]:
     """Parse GLOBAL_LOG + sunk files into structured human/machine-ready EXP entries."""
     if not GLOBAL_LOG.exists():
@@ -847,24 +949,17 @@ def _load_exp_entries() -> list[dict[str, Any]]:
     rows_meta: dict[str, dict[str, str]] = {}
     index_locations: dict[str, str] = {}
 
-    for line in content.splitlines():
-        m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
-        if not m_row:
-            continue
-        eid = _normalize_exp_id(m_row.group(1))
-        parts = [p.strip() for p in line.split("|")]
-        date_str = parts[2] if len(parts) > 2 else ""
-        exp_type = parts[3] if len(parts) > 3 else ""
-        title_raw = parts[4] if len(parts) > 4 else ""
-        location = parts[5] if len(parts) > 5 else ""
+    parsed_index = _parse_exp_log_index(content)
+    for row in parsed_index["all_rows"]:
+        eid = row["id"]
         rows_meta[eid] = {
-            "row": line,
-            "date": date_str,
-            "type": exp_type,
-            "title_raw": title_raw,
-            "location": location,
+            "row": row["row"],
+            "date": row["date"],
+            "type": row["type"],
+            "title_raw": row["title_raw"],
+            "location": row["location"],
         }
-        index_locations[eid] = location
+        index_locations[eid] = row["location"]
         if eid not in seen_ids:
             seen_ids.add(eid)
             ordered_ids.append(eid)
@@ -2242,7 +2337,19 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 
         handoff_file = proj_dir / handoff_relpath
         handoff_file.parent.mkdir(parents=True, exist_ok=True)
-        handoff_content = f"""# 当前状态与交接
+        if WORKSPACE_PROJECT.get("handoff_mode", "auto") == "compact":
+            _ensure_archive_index(handoff_file.parent / "交接归档")
+            current_block = _render_current_block(
+                agent=safe_owner,
+                now_str=f"{today} 00:00",
+                status="进行中：初始化建项",
+                done="项目目录、README 与交接入口已建立",
+                evidence="`README.md`",
+                todo="开始业务需求分析与一手事实核验",
+            )
+            write_text(handoff_file, _render_current_document(dir_name, current_block))
+        else:
+            handoff_content = f"""# 当前状态与交接
 
 - 项目：{dir_name}
 - 记录主体：{safe_owner}
@@ -2257,7 +2364,7 @@ def cmd_project_new(name: str, owner: str = "Agent") -> None:
 ## 3. 未完成与下一步
 - 开始业务需求分析与一手事实核验。
 """
-        write_text(handoff_file, handoff_content)
+            write_text(handoff_file, handoff_content)
 
         if GLOBAL_BOARD.exists():
             board_content = read_text(GLOBAL_BOARD)
@@ -2400,6 +2507,182 @@ def cmd_project_update(proj_key: str, status: str, entry: str | None = None) -> 
                     print(f"已补登并更新 {GLOBAL_BOARD.name} 登记表状态。")
 
 
+CURRENT_START = "<!-- CURRENT:START -->"
+CURRENT_END = "<!-- CURRENT:END -->"
+HANDOFF_WARN_LINES = 120
+HANDOFF_WARN_BYTES = 16 * 1024
+HANDOFF_TEMPLATE_MARKERS = (
+    "基础目录结构已按 SOP 初始化完成",
+    "开始业务需求分析与一手事实核验",
+    "- 待补充",
+)
+
+
+def _bullet_lines(text: str, empty: str = "- 待定") -> str:
+    lines: list[str] = []
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        lines.append(clean if re.match(r"^[-*]\s+", clean) else f"- {clean}")
+    return "\n".join(lines) if lines else empty
+
+
+def _render_current_block(
+    agent: str,
+    now_str: str,
+    status: str,
+    done: str,
+    evidence: str = "",
+    todo: str = "",
+) -> str:
+    evidence_section = ""
+    if evidence.strip():
+        evidence_section = f"\n### 证据\n{_bullet_lines(evidence)}\n"
+    return (
+        f"{CURRENT_START}\n"
+        f"- 更新时间：{now_str}（{agent}）\n"
+        f"- 当前状态：{status.strip()}\n\n"
+        f"### 已完成\n{_bullet_lines(done)}\n"
+        f"{evidence_section}\n"
+        f"### 未完成与下一步\n{_bullet_lines(todo)}\n"
+        f"{CURRENT_END}"
+    )
+
+
+def _render_current_document(project_name: str, current_block: str) -> str:
+    return (
+        "# 当前状态与交接\n\n"
+        f"- 项目：{project_name}\n"
+        "- 维护规则：本文件只保留当前状态；完整交接历史见 `交接归档/`。\n\n"
+        f"{current_block.strip()}\n\n"
+        "## 归档索引\n\n"
+        "- [交接归档](交接归档/README.md)\n"
+    )
+
+
+def _ensure_archive_index(archive_dir: Path) -> Path:
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    index_file = archive_dir / "README.md"
+    if not index_file.exists():
+        write_text(
+            index_file,
+            "# 交接归档索引\n\n"
+            "- 归档只增不改；更正另写并注明取代关系。\n"
+            "- 当前状态请返回上级 `当前状态与交接.md`。\n",
+        )
+    return index_file
+
+
+def _append_archive(archive_file: Path, turn_block: str) -> None:
+    archive_file.parent.mkdir(parents=True, exist_ok=True)
+    block = turn_block.strip()
+    if archive_file.exists():
+        old_text = read_text(archive_file)
+        if block in old_text:
+            return
+        write_text(archive_file, old_text.rstrip() + "\n\n" + block + "\n")
+    else:
+        write_text(archive_file, "# 交接归档\n\n" + block + "\n")
+
+    index_file = _ensure_archive_index(archive_file.parent)
+    index_text = read_text(index_file)
+    entry = f"- `{archive_file.name}`：{archive_file.stem.removeprefix('交接-')}"
+    if entry not in index_text:
+        write_text(index_file, index_text.rstrip() + "\n" + entry + "\n")
+
+
+def _extract_latest_handoff(text: str) -> dict[str, str] | None:
+    pattern = re.compile(
+        r"(?m)^##\s+(.+?)\s+交接（(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})）\s*$"
+    )
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return None
+    match = matches[-1]
+    section = text[match.start() :].strip()
+    status_match = re.search(r"(?m)^-\s*当前状态：(.+)$", section)
+    done_match = re.search(r"(?ms)^###\s*已完成\s*\n(.*?)(?=^###\s|\Z)", section)
+    evidence_match = re.search(r"(?ms)^###\s*证据\s*\n(.*?)(?=^###\s|\Z)", section)
+    todo_match = re.search(r"(?ms)^###\s*未完成与下一步\s*\n(.*?)(?=^###\s|\Z)", section)
+    return {
+        "agent": match.group(1).strip(),
+        "now_str": f"{match.group(2)} {match.group(3)}",
+        "status": status_match.group(1).strip() if status_match else "状态待人工核对",
+        "done": done_match.group(1).strip() if done_match else "已冻结旧交接文件",
+        "evidence": evidence_match.group(1).strip() if evidence_match else "",
+        "todo": todo_match.group(1).strip() if todo_match else "人工核对当前状态",
+    }
+
+
+def _read_readme_status(project_dir: Path) -> str:
+    for rel in ("README.md", "00_项目说明/项目说明.md"):
+        path = project_dir / rel
+        if not path.exists():
+            continue
+        match = re.search(
+            r"(?m)^-\s*(?:\*\*)?(?:当前状态|Status)(?:\*\*)?[：:]\s*(.+)$",
+            read_text(path),
+        )
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _migrate_legacy_handoff(project_dir: Path, handoff_file: Path) -> tuple[dict[str, str], Path]:
+    original = read_text(handoff_file)
+    digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    archive_dir = handoff_file.parent / "交接归档"
+    archive_file = archive_dir / f"legacy-当前状态与交接-{datetime.date.today():%Y%m%d}-{digest[:8]}.md"
+    write_text(archive_file, original)
+
+    index_file = _ensure_archive_index(archive_dir)
+    index_text = read_text(index_file)
+    entry = f"- `{archive_file.name}`：旧当前态冻结快照，SHA-256 `{digest}`"
+    if entry not in index_text:
+        write_text(index_file, index_text.rstrip() + "\n" + entry + "\n")
+
+    latest = _extract_latest_handoff(original)
+    if latest is None:
+        latest = {
+            "agent": "migration",
+            "now_str": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "status": _read_readme_status(project_dir) or "状态待人工核对",
+            "done": "已冻结旧交接文件，未识别到标准交接段",
+            "evidence": f"`{archive_file.relative_to(project_dir).as_posix()}`",
+            "todo": "人工核对当前状态并补充标准交接",
+        }
+    block = _render_current_block(**latest)
+    write_text(handoff_file, _render_current_document(project_dir.name, block))
+    return latest, archive_file
+
+
+def _replace_current_block(text: str, current_block: str) -> str:
+    pattern = re.compile(r"<!-- CURRENT:START -->.*?<!-- CURRENT:END -->", re.DOTALL)
+    if pattern.search(text):
+        return pattern.sub(lambda _: current_block, text, count=1)
+    return text.rstrip() + "\n\n" + current_block + "\n"
+
+
+def _status_category(status: str) -> str:
+    clean = re.sub(r"^\d{4}-\d{2}-\d{2}\s+", "", status.strip())
+    for prefix in ("已完成", "已交付", "已归档", "进行中", "阻塞", "暂停"):
+        if clean.startswith(prefix):
+            return "已完成" if prefix == "已交付" else prefix
+    return ""
+
+
+def _format_board_status(now: datetime.datetime, safe_status: str) -> str:
+    clean_status = safe_status.strip()
+    if re.match(
+        r"^(?:\d{4}-\d{2}-\d{2}\b|(?:进行中|阻塞|已交付|已完成|已归档|in progress|blocked|delivered|done|archived)[：:\s]+\d{4}-\d{2}-\d{2}\b)",
+        clean_status,
+        re.IGNORECASE,
+    ):
+        return clean_status
+    return f"{now:%Y-%m-%d} {clean_status}"
+
+
 def cmd_handoff_record(
     proj_key: str,
     agent: str,
@@ -2417,18 +2700,54 @@ def cmd_handoff_record(
             print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
             sys.exit(1)
 
-        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        now = datetime.datetime.now()
+        now_str = now.strftime("%Y-%m-%d %H:%M")
         handoff_file = p_dir / WORKSPACE_PROJECT["handoff_relpath"]
         handoff_file.parent.mkdir(parents=True, exist_ok=True)
 
-        done_lines = "\n".join(f"- {line.strip()}" for line in done.splitlines() if line.strip())
-        todo_lines = "\n".join(f"- {line.strip()}" for line in todo.splitlines() if line.strip()) if todo else "- 待定"
-        evidence_section = ""
-        if evidence:
-            evidence_lines = "\n".join(f"- {line.strip()}" for line in evidence.splitlines() if line.strip())
-            evidence_section = f"\n### 证据\n{evidence_lines}\n"
+        mode = WORKSPACE_PROJECT.get("handoff_mode", "auto")
+        existing_text = read_text(handoff_file) if handoff_file.exists() else ""
+        has_markers = bool(existing_text and CURRENT_START in existing_text and CURRENT_END in existing_text)
+        use_compact = (mode == "compact") or (mode == "auto" and has_markers)
 
-        turn_block = f"""
+        if use_compact:
+            if handoff_file.exists() and not has_markers:
+                _migrate_legacy_handoff(p_dir, handoff_file)
+                existing_text = read_text(handoff_file)
+
+            turn_block = (
+                f"## {safe_agent} 交接（{now_str}）\n\n"
+                f"- 当前状态：{safe_status}\n\n"
+                f"### 已完成\n{_bullet_lines(done)}\n\n"
+                f"### 证据\n{_bullet_lines(evidence) if evidence.strip() else '- 无'}\n\n"
+                f"### 未完成与下一步\n{_bullet_lines(todo)}"
+            ).strip()
+            archive_file = handoff_file.parent / "交接归档" / f"交接-{now:%Y%m%d}.md"
+            _append_archive(archive_file, turn_block)
+
+            current_block = _render_current_block(
+                agent=safe_agent,
+                now_str=now_str,
+                status=safe_status,
+                done=done,
+                evidence=evidence,
+                todo=todo,
+            )
+            if handoff_file.exists():
+                write_text(handoff_file, _replace_current_block(read_text(handoff_file), current_block))
+            else:
+                write_text(handoff_file, _render_current_document(p_dir.name, current_block))
+
+            print(f"已更新当前状态并归档完整交接：{handoff_file}")
+            print(f"归档文件：{archive_file}")
+        else:
+            done_lines = _bullet_lines(done)
+            todo_lines = _bullet_lines(todo)
+            evidence_section = ""
+            if evidence.strip():
+                evidence_section = f"\n### 证据\n{_bullet_lines(evidence)}\n"
+
+            turn_block = f"""
 ## {safe_agent} 交接（{now_str}）
 
 - 当前状态：{safe_status}
@@ -2439,16 +2758,38 @@ def cmd_handoff_record(
 ### 未完成与下一步
 {todo_lines}
 """
+            if handoff_file.exists():
+                write_text(handoff_file, existing_text.rstrip() + "\n\n" + turn_block.strip() + "\n")
+            else:
+                header = f"# 当前状态与交接\n\n- 项目：{p_dir.name}\n\n"
+                write_text(handoff_file, header + turn_block.strip() + "\n")
 
-        if handoff_file.exists():
-            old_text = read_text(handoff_file)
-            write_text(handoff_file, old_text.rstrip() + "\n\n" + turn_block.strip() + "\n")
-        else:
-            header = f"# 当前状态与交接\n\n- 项目：{p_dir.name}\n\n"
-            write_text(handoff_file, header + turn_block.strip() + "\n")
+            print(f"已向 {handoff_file} 写入交接记忆记录。")
 
-        print(f"已向 {handoff_file} 写入交接记忆记录。")
-        cmd_project_update(proj_key, f"{now_str.split()[0]} {safe_status}")
+        cmd_project_update(proj_key, _format_board_status(now, safe_status))
+
+
+def cmd_handoff_migrate(proj_key: str) -> None:
+    """Migrate a legacy append-only handoff file into current block + archive."""
+    with WorkspaceLock():
+        p_dir = find_project_dir(proj_key)
+        if not p_dir:
+            print(f"错误: 找不到项目 '{proj_key}'", file=sys.stderr)
+            sys.exit(1)
+        handoff_file = p_dir / WORKSPACE_PROJECT["handoff_relpath"]
+        if not handoff_file.exists():
+            print(f"错误: 交接文件不存在：{handoff_file}", file=sys.stderr)
+            sys.exit(1)
+
+        text = read_text(handoff_file)
+        if CURRENT_START in text and CURRENT_END in text:
+            print(f"已是受控格式，无需迁移：{handoff_file}")
+            return
+
+        _latest, archive_file = _migrate_legacy_handoff(p_dir, handoff_file)
+        print(f"迁移完成：{handoff_file}")
+        print(f"旧文件已冻结：{archive_file}")
+        print("README 与全局登记状态保持不变；如需同步请使用 project update。")
 
 
 CACHE_DIR_NAMES = {
@@ -2765,32 +3106,18 @@ def cmd_check_staged(json_output: bool = False) -> None:
     # 1. EXP structural hard errors only (never block on historical warnings)
     log_text = _read_staged_or_disk_text(GLOBAL_LOG)
     if log_text is not None:
-        m_cnt = re.search(r"### 现行条目（(\d+)\s*条）|### Active Entries \((\d+)\)", log_text)
-        declared_count = int(m_cnt.group(1) or m_cnt.group(2)) if m_cnt else None
-        row_ids: list[str] = []
-        non_sunk_ids: list[str] = []
-        for line in log_text.splitlines():
-            m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
-            if m_row:
-                eid = _normalize_exp_id(m_row.group(1))
-                row_ids.append(eid)
-                parts = [p.strip() for p in line.split("|")]
-                loc = parts[5] if len(parts) >= 6 else ""
-                if "下沉" not in loc and "sunk" not in loc.lower():
-                    non_sunk_ids.append(eid)
+        parsed_idx = _parse_exp_log_index(log_text)
+        declared_count = parsed_idx["declared_count"]
+        active_rows = parsed_idx["active_rows"]
+        dup_ids = parsed_idx["dup_ids"]
+        non_sunk_ids = parsed_idx["non_sunk_ids"]
 
-        if declared_count is not None and declared_count != len(row_ids):
+        if declared_count is not None and declared_count != len(active_rows):
             errors.append(
-                f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(row_ids)} 行。"
+                f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(active_rows)} 行。"
             )
-        seen_ids: set[str] = set()
-        dup_ids: set[str] = set()
-        for eid in row_ids:
-            if eid in seen_ids:
-                dup_ids.add(eid)
-            seen_ids.add(eid)
         if dup_ids:
-            errors.append(f"发现重复 EXP 编号: {', '.join(sorted(dup_ids))}")
+            errors.append(f"发现重复 EXP 编号: {', '.join(dup_ids)}")
         missing_bodies = [
             eid
             for eid in non_sunk_ids
@@ -2936,13 +3263,15 @@ CLOSED_STATUS_MARKERS = (
     "已归档",
     "已完成",
     "已交付完结",
+    "已交付",
     "archived",
     "completed",
     "closed",
+    "delivered",
     "done",
 )
-STRONG_ACTIVE_MARKERS = ("进行中", "待用户审片", "待审片", "in progress", "wip")
-ACTIVE_STATUS_MARKERS = ("进行中", "待", "验证", "in progress", "pending", "wip")
+STRONG_ACTIVE_MARKERS = ("进行中", "阻塞", "待用户审片", "待审片", "in progress", "blocked", "wip")
+ACTIVE_STATUS_MARKERS = ("进行中", "阻塞", "待", "验证", "in progress", "blocked", "pending", "wip")
 
 
 def _is_active_status_cell(status_cell: str) -> bool:
@@ -3126,7 +3455,8 @@ def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
                 raise ValueError("top-level JSON must be an object")
             ok(
                 f"配置文件有效: {CONFIG_FILENAME} "
-                f"(lang={WORKSPACE_LANG}, prefix={WORKSPACE_PROJECT['prefix']}, layout={WORKSPACE_PROJECT['layout']})"
+                f"(lang={WORKSPACE_LANG}, prefix={WORKSPACE_PROJECT['prefix']}, "
+                f"layout={WORKSPACE_PROJECT['layout']}, handoff_mode={WORKSPACE_PROJECT.get('handoff_mode', 'auto')})"
             )
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             err(f"配置文件解析失败: {cfg_path} ({exc})")
@@ -3148,41 +3478,32 @@ def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
     if GLOBAL_INBOX.is_file():
         ok(f"记忆收件箱存在: {GLOBAL_INBOX.name}")
     else:
-        warn(f"未找到记忆收件箱 ({GLOBAL_INBOX.name})，首次 inbox add 时将自动创建。")
+        ok("记忆收件箱未启用（inbox add 时可按需创建）。")
 
     # 3. EXP log consistency
     if GLOBAL_LOG.is_file():
         log_text = read_text(GLOBAL_LOG)
-        m_cnt = re.search(r"### 现行条目（(\d+)\s*条）|### Active Entries \((\d+)\)", log_text)
-        declared_count = int(m_cnt.group(1) or m_cnt.group(2)) if m_cnt else None
-
-        row_ids: list[str] = []
-        non_sunk_ids: list[str] = []
-        for line in log_text.splitlines():
-            m_row = re.match(r"^\|\s*(EXP-\d+)\s*\|", line)
-            if m_row:
-                eid = _normalize_exp_id(m_row.group(1))
-                row_ids.append(eid)
-                parts = [p.strip() for p in line.split("|")]
-                loc = parts[5] if len(parts) >= 6 else ""
-                if "下沉" not in loc and "sunk" not in loc.lower():
-                    non_sunk_ids.append(eid)
+        parsed_idx = _parse_exp_log_index(log_text)
+        declared_count = parsed_idx["declared_count"]
+        active_rows = parsed_idx["active_rows"]
+        anchor_rows = parsed_idx["anchor_rows"]
+        all_rows = parsed_idx["all_rows"]
+        dup_ids = parsed_idx["dup_ids"]
+        non_sunk_ids = parsed_idx["non_sunk_ids"]
 
         if declared_count is None:
             warn("经验日志未找到现行条目计数标题。")
-        elif declared_count != len(row_ids):
-            err(f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(row_ids)} 行。")
+        elif declared_count != len(active_rows):
+            err(f"经验索引计数不一致: 标题声明 {declared_count} 条，索引表实际 {len(active_rows)} 行。")
+        elif anchor_rows:
+            ok(f"经验索引计数一致: 现行 {len(active_rows)} 条，锚点 {len(anchor_rows)} 条。")
         else:
-            ok(f"经验索引计数一致: 共 {len(row_ids)} 条 EXP。")
+            ok(f"经验索引计数一致: 共 {len(active_rows)} 条 EXP。")
 
-        seen_ids: set[str] = set()
-        dup_ids: set[str] = set()
-        for eid in row_ids:
-            if eid in seen_ids:
-                dup_ids.add(eid)
-            seen_ids.add(eid)
         if dup_ids:
-            err(f"发现重复 EXP 编号: {', '.join(sorted(dup_ids))}")
+            err(f"发现重复 EXP 编号: {', '.join(dup_ids)}")
+        elif all_rows:
+            ok(f"EXP 编号唯一: 共 {len(all_rows)} 个。")
 
         missing_bodies = [
             eid
@@ -3191,7 +3512,7 @@ def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
         ]
         if missing_bodies:
             err(f"以下非下沉 EXP 缺少正文段落: {', '.join(missing_bodies)}")
-        elif row_ids:
+        elif non_sunk_ids:
             ok("所有非下沉 EXP 均有对应正文段落。")
 
         # Tag compliance check
@@ -3206,7 +3527,7 @@ def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
         if bad_tags:
             sample = ", ".join(f"#{t}" for t in bad_tags[:6])
             warn(f"发现 {len(bad_tags)} 个非全小写英文标签（示例: {sample}）；建议统一为小写英文短标签。")
-        elif row_ids:
+        elif all_rows:
             ok("所有 EXP 标签均符合全小写英文规范。")
 
         # File bloat check
@@ -3284,6 +3605,51 @@ def cmd_doctor(strict: bool = False, json_output: bool = False) -> None:
             warn(f"检出 {len(bad_subdirs)} 个疑似 URL 编码异常子目录: {', '.join(bad_subdirs[:5])}")
         else:
             ok("未检出异常 URL 编码项目子目录。")
+
+    # 5b. Compact handoff hygiene & board/README status consistency
+    if proj_dirs_on_disk:
+        board_status_map = {r["dir"]: r["status"] for r in _load_board_projects()}
+        h_mode = WORKSPACE_PROJECT.get("handoff_mode", "auto")
+        handoff_issues = 0
+        status_issues = 0
+        checked_compact = 0
+        for p_entry in proj_dirs_on_disk:
+            board_status = board_status_map.get(p_entry.name, "")
+            readme_status = _read_readme_status(p_entry)
+            if board_status and readme_status:
+                board_cat = _status_category(board_status)
+                readme_cat = _status_category(readme_status)
+                if board_cat and readme_cat and board_cat != readme_cat:
+                    status_issues += 1
+                    warn(f"状态冲突: {p_entry.name} 登记表={board_cat}，README={readme_cat}")
+
+            handoff_file = p_entry / WORKSPACE_PROJECT["handoff_relpath"]
+            if not handoff_file.exists():
+                if h_mode == "compact" and _status_category(board_status) in ("进行中", "阻塞"):
+                    handoff_issues += 1
+                    warn(f"活跃项目缺交接文件: {p_entry.name}")
+                continue
+
+            h_text = read_text(handoff_file)
+            is_compact_file = CURRENT_START in h_text or CURRENT_END in h_text
+            if h_mode == "compact" or is_compact_file:
+                checked_compact += 1
+                if h_text.count(CURRENT_START) != 1 or h_text.count(CURRENT_END) != 1:
+                    handoff_issues += 1
+                    warn(f"交接缺受控当前块: {p_entry.name}")
+                if any(marker in h_text for marker in HANDOFF_TEMPLATE_MARKERS):
+                    handoff_issues += 1
+                    warn(f"交接残留建项模板: {p_entry.name}")
+                h_lines = len(h_text.splitlines())
+                h_bytes = len(h_text.encode("utf-8"))
+                if h_lines > HANDOFF_WARN_LINES or h_bytes > HANDOFF_WARN_BYTES:
+                    handoff_issues += 1
+                    warn(f"交接文件超预算: {p_entry.name} {h_lines} 行 / {h_bytes} B")
+
+        if checked_compact > 0 and handoff_issues == 0:
+            ok("项目交接当前块与体积检查通过。")
+        if status_issues == 0:
+            ok("登记表与 README 状态分类一致。")
 
     # 6. Git & lock safety
     is_repo, dirty_lines, git_err = get_dirty_files()
@@ -4162,10 +4528,11 @@ def main() -> None:
 
     # --- handoff ---
     handoff_parser = subparsers.add_parser("handoff", help="多 Agent 交接记录管理")
-    handoff_parser.add_argument("project", help="项目编号或名称")
-    handoff_parser.add_argument("--agent", required=True, help="执行主体 Agent 名字")
-    handoff_parser.add_argument("--status", required=True, help="最新状态")
-    handoff_parser.add_argument("--done", required=True, help="已完成工作清单")
+    handoff_parser.add_argument("project_or_action", help="项目编号/名称，或 migrate")
+    handoff_parser.add_argument("project", nargs="?", help="migrate 模式下的项目编号/名称")
+    handoff_parser.add_argument("--agent", help="执行主体 Agent 名字（记录模式必填）")
+    handoff_parser.add_argument("--status", help="最新状态（记录模式必填）")
+    handoff_parser.add_argument("--done", help="已完成工作清单（记录模式必填）")
     handoff_parser.add_argument("--evidence", default="", help="关键证据路径或核验证明")
     handoff_parser.add_argument("--todo", default="", help="未完成与下一步计划")
 
@@ -4320,14 +4687,21 @@ def main() -> None:
                 include_hooks=args.hooks,
             )
         elif args.command == "handoff":
-            cmd_handoff_record(
-                proj_key=args.project,
-                agent=args.agent,
-                status=args.status,
-                done=args.done,
-                evidence=args.evidence,
-                todo=args.todo,
-            )
+            if args.project_or_action == "migrate":
+                if not args.project:
+                    handoff_parser.error("handoff migrate 需要项目编号或名称")
+                cmd_handoff_migrate(args.project)
+            else:
+                if not args.agent or not args.status or not args.done:
+                    handoff_parser.error("记录模式需要 --agent、--status、--done")
+                cmd_handoff_record(
+                    proj_key=args.project_or_action,
+                    agent=args.agent,
+                    status=args.status,
+                    done=args.done,
+                    evidence=args.evidence,
+                    todo=args.todo,
+                )
         elif args.command == "status":
             cmd_status(guard=args.guard, json_output=args.json_output)
         elif args.command == "guard":

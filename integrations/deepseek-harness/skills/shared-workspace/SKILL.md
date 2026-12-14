@@ -22,7 +22,7 @@ python <this-skill-dir>/scripts/workspace_tool.py <command>
 
 If installed via PyPI / `uvx`, you can also invoke `agent-workspace <command>` directly (or attach the MCP server via `uvx agent-shared-workspace`).
 
-Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwise the current working directory.
+Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwise the current working directory. Machine-generated local copies may also pin `DEFAULT_WORKSPACE_ROOT`; portable distributions keep it as `None`.
 
 ## When to Use Each Command
 
@@ -42,6 +42,7 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 | New evidence on an existing pitfall (never duplicate) | `exp update EXP-001 --note "..." --agent "<name>"` |
 | Starting a new project | `project new "<name>" --owner "<agent>"` (never mkdir manually) |
 | Finishing a phase or handing off to another agent | `handoff <id> --agent "<name>" --status "..." --done "..." --evidence "..." --todo "..."` |
+| Migrating a legacy append-only handoff to current-block + archive | `handoff migrate <id>` |
 | Before ending the session | `guard` (or `guard --warn-only`) to check dirty files, then `commit -m "..."` |
 
 ## Operating Rules
@@ -51,8 +52,9 @@ Workspace root resolution: `AGENT_WORKSPACE_ROOT` environment variable, otherwis
 3. Supports both compact (`Project_XXX_`) and configurable five-folder (`ProjectXXX_`) layouts, plus `governance.tag_policy` (`normalize` or `ascii-lower`) via `workspace.config.json`.
 4. For project-specific troubleshooting details, pass `--sink <project-id>` to keep the global index compact.
 5. `project audit` is strictly read-only — it never deletes caches or duplicates automatically.
-5. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
-6. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
+6. Supports dual-mode `handoff` (`project.handoff_mode`: `auto` | `compact` | `append`); migrated files (`<!-- CURRENT:START -->`) and `compact` workspaces keep only the latest block in `当前状态与交接.md` and archive full history under `交接归档/`.
+7. Never leave uncommitted changes at task exit — run `guard` and `commit -m "..."`.
+8. Never record secrets, tokens, passwords, or personal credentials in workspace docs.
 
 ## Quick Command Reference
 
@@ -80,6 +82,7 @@ python scripts/workspace_tool.py project audit 001
 python scripts/workspace_tool.py setup --client claude --hooks
 python scripts/workspace_tool.py hook install
 python scripts/workspace_tool.py handoff 001 --agent "codex" --status "Rate limiter verified" --done "12 tests passing" --evidence "tests/test_rl.py" --todo "Canary deploy"
+python scripts/workspace_tool.py handoff migrate 001
 python scripts/workspace_tool.py guard
 python scripts/workspace_tool.py commit -m "docs: record EXP-001 and P001 handoff"
 ```

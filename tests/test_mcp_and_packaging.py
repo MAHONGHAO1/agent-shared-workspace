@@ -245,7 +245,7 @@ class McpAndPackagingTest(unittest.TestCase):
             self.assertEqual(set(by_id.keys()), set(range(1, 27)))
 
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-shared-workspace")
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.4.1")
             self.assertIn("resources", by_id[1]["result"]["capabilities"])
             self.assertIn("prompts", by_id[1]["result"]["capabilities"])
             tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
@@ -467,7 +467,7 @@ class McpAndPackagingTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
         reply = json.loads(proc.stdout.decode("utf-8").strip())
-        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.4.0")
+        self.assertEqual(reply["result"]["serverInfo"]["version"], "0.4.1")
 
     def test_bundled_copies_are_in_sync(self) -> None:
         canonical_tool = (ROOT / "src" / "workspace_tool.py").read_bytes()

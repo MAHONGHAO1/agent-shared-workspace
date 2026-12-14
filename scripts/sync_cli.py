@@ -30,6 +30,7 @@ TARGETS = [
 
 SKILL_SOURCE = ROOT / "skills" / "shared-workspace" / "SKILL.md"
 SKILL_TARGETS = [
+    ROOT / "examples" / "SKILL.md",
     ROOT
     / "integrations"
     / "deepseek-harness"

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.1] - 2026-12-14
+
+### Added
+- **Dual-Mode Compact Handoffs & Migration (`project.handoff_mode` & `handoff migrate`)**:
+  - Configurable `project.handoff_mode` (`auto` | `compact` | `append`, default `auto`) in `workspace.config.json`.
+  - When `compact` is enabled or a handoff file already contains `<!-- CURRENT:START -->` / `<!-- CURRENT:END -->` markers, `handoff` keeps only the latest current-state block in `docs/当前状态与交接.md` and appends full timestamped records to `docs/交接归档/交接-YYYYMMDD.md`; unmigrated append-only workspaces remain 100% compatible under `auto`/`append`.
+  - Added idempotent `handoff migrate <project>` to freeze legacy append-only handoffs with SHA-256 checksums into `docs/交接归档/` and extract the latest state block.
+- **Portable Local Skill Generator (`scripts/sync_local_workspace.py`)**: Parameterized `--workspace <path>` script to generate a machine-local `shared-workspace` skill copy with pinned `DEFAULT_WORKSPACE_ROOT` and SHA-256 verification.
+
+### Fixed
+- **Dual-Table EXP Log Support (`doctor`, `check-staged`, BM25 `_load_exp_entries`)**: Scoped index parsing strictly to `## 经验索引` / `## Experience Index` and cleanly separated Active (`现行条目`) and Anchor (`已并入/下沉/固化锚点`) tables so body tables and anchor pointers never trigger false duplicate/missing-body errors or corrupt BM25 metadata.
+- **Cleaner Active Status & Handoff Hygiene**: Treated `已交付`/`delivered` as closed unless paired with strong active markers (such as `进行中`, `阻塞`, `待用户审片`), avoided duplicate `YYYY-MM-DD` date prefixes on board updates, and added compact handoff block/size and board-vs-README status consistency checks to `doctor`.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Interactive Showcase](https://img.shields.io/badge/interactive-mahonghao1.github.io%2Fworkspace-c43c1c.svg)](https://mahonghao1.github.io/workspace/)
 
-I built `agent-shared-workspace` (`v0.4.0`, Python stdlib only, zero external dependencies) while juggling Codex, Claude Code, Antigravity, and DeepSeek Harness across the same local projects.
+I built `agent-shared-workspace` (`v0.4.1`, Python stdlib only, zero external dependencies) while juggling Codex, Claude Code, Antigravity, and DeepSeek Harness across the same local projects.
 
 Want to see how concurrent file locking, pitfall recall, and two-stage inbox promotion work before installing? Try the [interactive showcase](https://mahonghao1.github.io/workspace/) right in your browser.
 

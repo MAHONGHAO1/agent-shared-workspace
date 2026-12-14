@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![互动展示页](https://img.shields.io/badge/interactive-mahonghao1.github.io%2Fworkspace-c43c1c.svg)](https://mahonghao1.github.io/workspace/)
 
-这是我在电脑上同时混用 Codex、Claude Code、Antigravity、DeepSeek Harness 做项目时，被「多端失忆」折磨出来的纯文本共享记忆工具（当前版本 **`v0.4.0`**，只用 Python 标准库，零外部依赖）。
+这是我在电脑上同时混用 Codex、Claude Code、Antigravity、DeepSeek Harness 做项目时，被「多端失忆」折磨出来的纯文本共享记忆工具（当前版本 **`v0.4.1`**，只用 Python 标准库，零外部依赖）。
 
 不想先装，可以先去 [网页互动展示页](https://mahonghao1.github.io/workspace/) 点几下，直接看多个 Agent 怎么接力、怎么抢锁、怎么查踩坑库。
 
