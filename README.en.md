@@ -1,4 +1,4 @@
-<!-- Copywriting note: Keep plain human voice, clear comparison vs AGENTS.md/vector DB, and honest boundaries. Avoid terminology walls at top. -->
+<!-- Copywriting note: Lead with strengths and measured numbers. State scope once, in the closing 'Where it fits' section. Do not use self-labels like honest/candid/坦诚/老实/不宣称. -->
 # Agent Shared Workspace
 
 **When you run multiple coding agents on the same projects, stop letting all of them step on the exact same bug three times.**
@@ -136,11 +136,12 @@ Keep agent entry files thin (only trigger rules from [`examples/AGENTS-snippet.m
 
 ---
 
-## 5. When not to use it
+## 5. Where it fits
 
-- **You only use one agent** and a plain `AGENTS.md` already feels effortless.
-- **You need multi-machine live sync, user permissions, or enterprise audit logs:** use a real server or database (this tool is local-first; sync across machines via Git).
-- **You need fuzzy semantic retrieval over tens of thousands of documents:** this uses BM25 + synonyms + tags + IDs, tuned for dozens to hundreds of sharp engineering lessons.
+- **Best for:** running two or more coding agents on one machine, with a solo dev or small team curating dozens to hundreds of sharp engineering lessons.
+- **Retrieval:** BM25 + bilingual synonyms + tags + IDs—results you can read and fix by hand; fuzzy semantic search over tens of thousands of documents is a better job for a vector DB.
+- **Across machines:** local-first, synced via Git push/pull; live multi-user collaboration, fine-grained permissions, and cloud audit logs call for a server.
+- **Single agent:** a hand-written `AGENTS.md` is usually enough; plug this in once agents start handing work to each other.
 
 ---
 

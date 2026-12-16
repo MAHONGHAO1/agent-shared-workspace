@@ -1,4 +1,4 @@
-<!-- Copywriting note: Keep plain human voice, clear comparison vs AGENTS.md/vector DB, and honest boundaries. Avoid terminology walls at top. -->
+<!-- Copywriting note: Lead with strengths and measured numbers. State scope once, in the closing 'Where it fits' section. Do not use self-labels like honest/candid/坦诚/老实/不宣称. -->
 # Agent Shared Workspace
 
 **同时用几个 Coding Agent，别让它们各记各的、同一个坑踩三遍。**
@@ -175,11 +175,12 @@ agent-workspace commit -m "docs: 初始化工作区并沉淀 EXP-001"
 
 ---
 
-## 五、坦诚说清：什么时候不该用它
+## 五、适用场景
 
-- **你平时只用一个 Agent，且手写一份 `AGENTS.md` 就够顺手了**：不需要多加一层 CLI 和锁。
-- **你需要多人跨机器实时协同、细粒度权限控制或云端审计**：直接用服务端或专业数据库（本工具面向单机多 Agent，跨机只靠 Git push/pull 同步）。
-- **你想要大海捞针式的语义联想，管理上万篇文档**：它做的是 BM25 + 中英同义词 + 标签 + 编号检索，最适合单人或小团队维护几十到几百条高密度实战经验。
+- **最适合**：在同一台电脑上混用两个以上 Coding Agent，单人或小团队维护几十到几百条高密度实战经验。
+- **检索方式**：BM25 + 中英同义词 + 标签 + 编号，结果看得懂、改得动；面向上万篇文档的语义联想检索更适合向量库。
+- **跨机器**：本地优先，跨机靠 Git push/pull 同步；多人实时协同、细粒度权限和云端审计需要服务端方案。
+- **只用一个 Agent 时**：手写一份 `AGENTS.md` 通常就够，开始多 Agent 接力时再接入。
 
 ---
 
