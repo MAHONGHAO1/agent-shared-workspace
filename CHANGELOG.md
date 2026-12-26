@@ -1,5 +1,7 @@
 # Changelog
 
+All notable changes follow Keep a Changelog using four canonical sections: Added, Changed, Fixed, and Removed (empty sections are omitted).
+
 ## [0.4.1] - 2026-12-14
 
 ### Added
@@ -25,7 +27,7 @@
 - **Claude Code SessionStart/Stop hook onboarding (`setup --hooks`)**: Preview or safely merge non-blocking `SessionStart` (`brief --budget 1800`) and `Stop` (`guard --warn-only`) hooks into `.claude/settings.json` with `.bak` backup while preserving existing `env` and other keys. Also added top-level `--workspace` override and `guard --warn-only`.
 - **Zero-cache in-memory BM25 + bilingual synonyms + `exp recommend`**: Pure-stdlib BM25 ranker (`k1=1.5, b=0.75`) with ASCII + CJK 2-gram tokenization, bidirectional CN/EN synonym expansion (`DEFAULT_SYNONYM_GROUPS` + `search.synonyms` in `workspace.config.json`), upgraded `exp search`, new `exp recommend` + MCP `exp_recommend`, and BM25-powered `brief` recall.
 
-### Improved
+### Changed
 - **Cleaner human index tables (`exp add`)**: Strips `#tag` tails from human titles while storing normalized `#tag` metadata cleanly inside the body (`- 标签：` / `- Tags:`).
 
 ## [0.3.0] - 2026-12-11
@@ -36,7 +38,7 @@
 - **Read-only disk audit (`project audit`)**: `agent-workspace project audit [id] [--top N] [--min-dup-mb M]` (and MCP `project_audit`) reports top project footprints, rebuildable caches (`node_modules`, `.venv`, `.remotion`, `__pycache__`, etc.), and SHA-256 exact duplicate large files without modifying files.
 - **External onboarding wizard (`setup`)**: `agent-workspace setup` (and read-only MCP `workspace_setup`) previews ready-to-paste MCP JSON and thin entry snippets for Claude Code, Codex, Cursor, Antigravity, and DeepSeek Harness, with opt-in `--write` backup + marker-block idempotency.
 
-### Improved
+### Changed
 - **Smarter `status` & deeper `doctor`**: `status` inspects the status column accurately so closed rows with notes containing `"待"` are not misclassified as active; `doctor` additionally checks non-standard tags, `GLOBAL_LOG` size thresholds, processed inbox archive buildup, project index sync, and URL-encoded (`%XX`) project subdirectories.
 
 ## [0.2.1] - 2026-12-06
